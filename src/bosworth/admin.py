@@ -2,7 +2,9 @@
 
 Runs on the host against the database file, never over MCP, so every MCP tool stays
 read-only. Each action is scoped to one tenant through ``policy.operator_scope`` and
-audited under the ``bosworth:operator`` issuer with the local user name.
+audited under the ``bosworth:operator`` issuer with the local user name. Commands with
+no tenant (``migrate``, ``list-tenants``, ``prune-audit``) and refused or failed
+commands are audited too, with a reason code and no request values (design §10).
 
 The database path comes from ``--db`` or ``BOSWORTH_DB_PATH``. ``migrate`` creates the
 file (mode 0600) if needed; every other command needs an existing, migrated database.
@@ -17,10 +19,23 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from bosworth.audit import AUDIT_RETENTION_DAYS, SqliteAuditSink, prune_audit
-from bosworth.policy import ADMIN_READ, ADMIN_WRITE, ROLE_PERMISSIONS, operator_scope
+from bosworth.audit import AUDIT_RETENTION_DAYS, AuditEvent, SqliteAuditSink, prune_audit
+from bosworth.policy import (
+    ADMIN_READ,
+    ADMIN_WRITE,
+    OPERATOR_ISSUER,
+    ROLE_PERMISSIONS,
+    operator_scope,
+)
 from bosworth.store import repository
-from bosworth.store.db import StoreError, connect, latest_version, migrate, schema_version
+from bosworth.store.db import (
+    StoreError,
+    connect,
+    latest_version,
+    migrate,
+    schema_version,
+    transaction,
+)
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -65,9 +80,61 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     p.add_argument("--days", type=int, default=AUDIT_RETENTION_DAYS)
 
 
+class CommandRefused(Exception):
+    """An operator request Bosworth will not carry out, with an audit reason code."""
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 def _fail(message: str, code: int = EXIT_FAILED) -> int:
     print(f"bosworth admin: {message}", file=sys.stderr)
     return code
+
+
+def _operation(command: str) -> str:
+    return "admin:" + command.replace("-", "_")
+
+
+def _emit(audit: SqliteAuditSink, actor: str, command: str, *, decision: str, reason: str) -> None:
+    """Record a host CLI action that has no tenant scope of its own (design §10)."""
+    audit.emit(
+        AuditEvent(
+            operation=_operation(command),
+            decision=decision,
+            reason=reason,
+            issuer=OPERATOR_ISSUER,
+            subject=actor,
+        )
+    )
+
+
+def _failure_reason(exc: BaseException) -> str:
+    if isinstance(exc, CommandRefused):
+        return exc.reason
+    if isinstance(exc, ValueError):
+        return "invalid_argument"
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "conflict"
+    return "store_error"
+
+
+def _audit_failure(
+    conn: sqlite3.Connection, audit: SqliteAuditSink, actor: str, command: str, exc: Exception
+) -> None:
+    """Audit a refused or failed command. Holds no request values, only a reason code.
+
+    Best effort: if the database itself is the problem (locked, wrong schema), the
+    message on stderr is the only record and the original error is what the operator
+    needs to see.
+    """
+    try:
+        if schema_version(conn) != latest_version():
+            return
+        _emit(audit, actor, command, decision="deny", reason=_failure_reason(exc))
+    except sqlite3.Error:
+        pass
 
 
 def _open(path: str, *, create: bool) -> sqlite3.Connection:
@@ -93,13 +160,15 @@ def run(args: argparse.Namespace) -> int:
     actor = getpass.getuser()
     try:
         conn = _open(path, create=command == "migrate")
-    except StoreError as exc:
+    except (StoreError, OSError, sqlite3.Error) as exc:
         return _fail(str(exc))
     try:
         audit = SqliteAuditSink(conn)
-        return _dispatch(conn, audit, actor, command, args)
-    except (StoreError, ValueError, sqlite3.IntegrityError) as exc:
-        return _fail(str(exc))
+        try:
+            return _dispatch(conn, audit, actor, command, args)
+        except (CommandRefused, StoreError, ValueError, OSError, sqlite3.Error) as exc:
+            _audit_failure(conn, audit, actor, command, exc)
+            return _fail(str(exc))
     finally:
         conn.close()
 
@@ -114,6 +183,7 @@ def _dispatch(
     if command == "migrate":
         applied = migrate(conn)
         version = schema_version(conn)
+        _emit(audit, actor, command, decision="allow", reason="operator")
         if applied:
             print(f"migrated to schema version {version} (applied {applied})")
         else:
@@ -126,18 +196,22 @@ def _dispatch(
         return EXIT_OK
 
     if command == "list-tenants":
+        _emit(audit, actor, command, decision="allow", reason="operator")
         for tenant in repository.list_tenants(conn):
             print(f"{tenant.tenant_id}\t{tenant.name}\t{tenant.created_at}")
         return EXIT_OK
 
     if command == "prune-audit":
-        removed = prune_audit(conn, retention_days=args.days)
+        # Pruning and its own record commit together, so the deletion is never silent.
+        with transaction(conn):
+            removed = prune_audit(conn, retention_days=args.days)
+            _emit(audit, actor, command, decision="allow", reason="operator")
         print(f"removed {removed} audit records older than {args.days} days")
         return EXIT_OK
 
     known = {t.tenant_id for t in repository.list_tenants(conn)}
     if args.tenant not in known:
-        return _fail(f"no tenant {args.tenant}")
+        raise CommandRefused(f"no tenant {args.tenant}", "unknown_tenant")
 
     if command == "list-members":
         scope = operator_scope(

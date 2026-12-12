@@ -93,6 +93,20 @@ def _text(name: str, value: str, limit: int) -> str:
     return value
 
 
+def _identity(name: str, value: str, limit: int) -> str:
+    """Validate an issuer or subject without changing it.
+
+    Tokens are matched on the exact ``iss`` and ``sub`` strings, so trimming here would
+    grant a membership to a different principal than the operator typed. Surrounding
+    whitespace is refused rather than removed.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be text")
+    if value != value.strip():
+        raise ValueError(f"{name} must not start or end with whitespace")
+    return _text(name, value, limit)
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
@@ -107,20 +121,22 @@ def _actor(scope: TenantScope) -> str:
 def create_tenant(conn: sqlite3.Connection, *, name: str, audit: AuditSink, actor: str) -> Tenant:
     """Create a tenant. Host CLI only; audited as an operator action."""
     tenant = Tenant(_new_id("tn"), _text("name", name, MAX_TITLE), utc_now())
-    conn.execute(
-        "INSERT INTO tenants (tenant_id, name, created_at) VALUES (?, ?, ?)",
-        (tenant.tenant_id, tenant.name, tenant.created_at),
-    )
-    audit.emit(
-        AuditEvent(
-            operation="admin:create_tenant",
-            decision="allow",
-            reason="operator",
-            issuer=OPERATOR_ISSUER,
-            subject=actor,
-            tenant_id=tenant.tenant_id,
+    # One transaction: a tenant never exists without its audit record.
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO tenants (tenant_id, name, created_at) VALUES (?, ?, ?)",
+            (tenant.tenant_id, tenant.name, tenant.created_at),
         )
-    )
+        audit.emit(
+            AuditEvent(
+                operation="admin:create_tenant",
+                decision="allow",
+                reason="operator",
+                issuer=OPERATOR_ISSUER,
+                subject=actor,
+                tenant_id=tenant.tenant_id,
+            )
+        )
     return tenant
 
 
@@ -174,8 +190,8 @@ def add_member(
 ) -> bool:
     """Grant or restore membership. Returns False if it was already active."""
     _require(scope, {ADMIN_WRITE})
-    issuer = _text("issuer", issuer, MAX_URL)
-    subject = _text("subject", subject, MAX_IDENTIFIER)
+    issuer = _identity("issuer", issuer, MAX_URL)
+    subject = _identity("subject", subject, MAX_IDENTIFIER)
     if issuer == OPERATOR_ISSUER:
         raise ValueError("the operator issuer cannot hold a membership")
     if role not in ROLE_PERMISSIONS:
@@ -218,6 +234,8 @@ def revoke_member(
 ) -> bool:
     """Revoke an active membership. Takes effect on the next request (AT-D6)."""
     _require(scope, {ADMIN_WRITE})
+    issuer = _identity("issuer", issuer, MAX_URL)
+    subject = _identity("subject", subject, MAX_IDENTIFIER)
     with transaction(conn):
         principal_id = _principal_id(conn, issuer, subject, create=False)
         if principal_id is None:

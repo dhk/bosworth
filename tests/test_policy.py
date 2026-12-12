@@ -122,6 +122,22 @@ def test_scope_cannot_be_forged_or_copied(world):
         scope.tenant_id = world.tenant_b  # type: ignore[misc]
 
 
+def test_scope_backing_fields_cannot_be_changed_or_deleted(world):
+    scope = world.authorize(ALICE, world.tenant_a, WORK_READ)
+    for name, value in (
+        ("_tenant_id", world.tenant_b),
+        ("_operation", "admin:write"),
+        ("_principal", ALICE),
+        ("extra", 1),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(scope, name, value)
+    for name in ("_tenant_id", "_operation", "_principal"):
+        with pytest.raises(AttributeError):
+            delattr(scope, name)
+    assert (scope.tenant_id, scope.operation) == (world.tenant_a, WORK_READ)
+
+
 def test_at_d6_revoked_membership_denies_next_call_with_same_principal(world):
     # Same verified principal (same token) on both calls.
     assert world.authorize(ALICE, world.tenant_a, WORK_READ)

@@ -91,9 +91,15 @@ class TenantScope:
     ) -> None:
         if _token is not _MINT:
             raise TypeError("TenantScope can only be issued by authorize() or operator_scope()")
-        self._tenant_id = tenant_id
-        self._principal = principal
-        self._operation = operation
+        object.__setattr__(self, "_tenant_id", tenant_id)
+        object.__setattr__(self, "_principal", principal)
+        object.__setattr__(self, "_operation", operation)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("TenantScope is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("TenantScope is immutable")
 
     @property
     def tenant_id(self) -> str:

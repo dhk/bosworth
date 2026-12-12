@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from bosworth.policy import WORK_READ, AccessDenied
@@ -149,3 +151,32 @@ def test_at_d8_nothing_keyed_to_tenant_b_holds_tenant_a_identifiers(world):
     flat = " ".join(str(value) for row in keyed_to_b for value in row)
     for value in secrets_of_a:
         assert value not in flat
+
+
+@pytest.mark.parametrize(
+    ("issuer", "subject"),
+    [
+        (ALICE.issuer, " user_alice "),
+        (ALICE.issuer, "user_alice\t"),
+        (" " + ALICE.issuer, ALICE.subject),
+    ],
+)
+def test_padded_identity_is_refused_not_trimmed(world, issuer, subject):
+    # Tokens match on exact iss and sub, so trimming would grant a different principal.
+    scope = world.admin(world.tenant_b)
+    with pytest.raises(ValueError, match="whitespace"):
+        repository.add_member(world.conn, scope, issuer=issuer, subject=subject, role="owner")
+    with pytest.raises(ValueError, match="whitespace"):
+        repository.revoke_member(world.conn, scope, issuer=issuer, subject=subject)
+    with pytest.raises(AccessDenied):
+        world.authorize(ALICE, world.tenant_b, WORK_READ)
+
+
+def test_tenant_is_not_created_when_its_audit_record_fails(conn):
+    class BrokenSink:
+        def emit(self, event):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    with pytest.raises(sqlite3.OperationalError):
+        repository.create_tenant(conn, name="pilot", audit=BrokenSink(), actor="tester")
+    assert repository.list_tenants(conn) == []

@@ -138,3 +138,92 @@ def test_sqlite_audit_sink_and_pruning(conn):
 def test_prune_audit_command(db, capsys):
     code, out, _ = run(db, capsys, "prune-audit", "--days", "180")
     assert code == 0 and out.startswith("removed 0 audit records")
+
+
+def _audit_rows(db):
+    conn = sqlite3.connect(db)
+    try:
+        return [
+            tuple(r)
+            for r in conn.execute(
+                "SELECT operation, decision, reason, issuer, subject, tenant_id"
+                " FROM audit_events ORDER BY rowid"
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def test_tenantless_commands_are_audited(db, capsys):
+    assert run(db, capsys, "list-tenants")[0] == 0
+    assert run(db, capsys, "prune-audit")[0] == 0
+    rows = _audit_rows(db)
+    ops = [(r[0], r[1], r[2], r[3], r[5]) for r in rows]
+    assert ops == [
+        ("admin:migrate", "allow", "operator", "bosworth:operator", None),
+        ("admin:list_tenants", "allow", "operator", "bosworth:operator", None),
+        ("admin:prune_audit", "allow", "operator", "bosworth:operator", None),
+    ]
+    assert all(r[4] for r in rows)  # the local user name
+
+
+def test_prune_keeps_its_own_record(db, capsys):
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE audit_events SET at = '2000-01-01T00:00:00Z'")
+    conn.commit()
+    conn.close()
+    code, out, _ = run(db, capsys, "prune-audit", "--days", "1")
+    assert code == 0 and out.startswith("removed 1 audit records")
+    assert [r[0] for r in _audit_rows(db)] == ["admin:prune_audit"]
+
+
+def test_validation_failure_is_audited_without_request_values(db, capsys):
+    code, _, err = run(db, capsys, "add-tenant", "--name", "   ")
+    assert code == 1 and "name must be" in err
+    last = _audit_rows(db)[-1]
+    assert last[:4] == ("admin:add_tenant", "deny", "invalid_argument", "bosworth:operator")
+    assert last[5] is None
+
+
+def test_unknown_tenant_is_audited_without_the_requested_id(db, capsys):
+    code, _, err = run(db, capsys, "list-members", "--tenant", "tn_probe")
+    assert code == 1 and "no tenant" in err
+    last = _audit_rows(db)[-1]
+    assert last[:3] == ("admin:list_members", "deny", "unknown_tenant")
+    assert "tn_probe" not in repr(_audit_rows(db))
+
+
+def test_padded_subject_is_refused_and_audited(db, capsys):
+    _, tenant, _ = run(db, capsys, "add-tenant", "--name", "pilot")
+    code, _, err = run(
+        db,
+        capsys,
+        "add-member",
+        "--tenant",
+        tenant,
+        "--issuer",
+        "https://auth.example.test",
+        "--subject",
+        " user_1 ",
+    )
+    assert code == 1 and "whitespace" in err
+    assert _audit_rows(db)[-1][:3] == ("admin:add_member", "deny", "invalid_argument")
+
+
+def test_database_errors_are_reported_without_a_traceback(db, capsys, monkeypatch):
+    from bosworth.store import repository
+
+    def locked(conn):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(repository, "list_tenants", locked)
+    code, _, err = run(db, capsys, "list-members", "--tenant", "tn_x")
+    assert code == 1 and err == "bosworth admin: database is locked"
+    assert _audit_rows(db)[-1][:3] == ("admin:list_members", "deny", "store_error")
+
+
+def test_unopenable_database_is_reported_without_a_traceback(tmp_path, capsys):
+    folder = tmp_path / "a-directory"
+    folder.mkdir()
+    assert main(["admin", "--db", str(folder), "migrate"]) == 1
+    assert capsys.readouterr().err.startswith("bosworth admin: ")
