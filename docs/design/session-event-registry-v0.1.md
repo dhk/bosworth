@@ -4,6 +4,12 @@
 **Scope:** Deliberately minimal  
 **Purpose:** Test whether sessions and human interactions can be observed consistently across AI clients and devices.
 
+> **Relationship to MVP v0.1 (2026-12-12):** this registry remains an
+> independent, metadata-only instrumentation experiment. It is not a
+> prerequisite for the [MVP v0.1 design baseline](mvp-v0.1.md), which recovers
+> work from explicitly linked source records rather than observed client
+> sessions. Its no-transcript privacy contract is unchanged.
+
 ## 1. Objective
 
 Build the smallest possible shared registry that can answer:
