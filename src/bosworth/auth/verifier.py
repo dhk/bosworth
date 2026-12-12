@@ -8,6 +8,7 @@ one test. Any failure raises ``InvalidToken`` and the caller answers with the st
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Callable
@@ -33,8 +34,11 @@ class InvalidToken(Exception):
     """The token must be refused with 401. The message is for logs only."""
 
 
-def _is_number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+def _is_numeric_date(value: Any) -> bool:
+    """A finite JSON number. ``inf``/``nan`` (from ``1e999`` or ``NaN``) are refused."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return math.isfinite(value)
 
 
 def parse_scopes(claims: dict[str, Any]) -> list[str]:
@@ -76,9 +80,10 @@ class JwtVerifier:
         kid = header.get("kid")
         if not isinstance(kid, str) or not kid:
             raise InvalidToken("kid missing")
-        typ = header.get("typ")
-        if typ is not None and (not isinstance(typ, str) or typ.lower() not in ACCEPTED_TYP):
-            raise InvalidToken("typ not at+jwt")
+        if "typ" in header:  # present, even as null, means it must say at+jwt
+            typ = header["typ"]
+            if not isinstance(typ, str) or typ.lower() not in ACCEPTED_TYP:
+                raise InvalidToken("typ not at+jwt")
 
         key = await self._keys.get_key(kid)
         if key is None:
@@ -128,18 +133,20 @@ class JwtVerifier:
             raise InvalidToken("wrong audience")
 
         exp = claims.get("exp")
-        if not _is_number(exp) or exp <= now - self._leeway:
+        if not _is_numeric_date(exp) or exp <= now - self._leeway:
             raise InvalidToken("expired or no exp")
         for name in ("nbf", "iat"):
             value = claims.get(name)
             if value is None:
                 continue
-            if not _is_number(value) or value > now + self._leeway:
+            if not _is_numeric_date(value) or value > now + self._leeway:
                 raise InvalidToken(f"{name} in the future")
 
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub.strip():
             raise InvalidToken("sub missing")
 
-        if claims.get("sub_profile") in REJECTED_SUB_PROFILES:
-            raise InvalidToken("agent token refused")
+        if "sub_profile" in claims:
+            profile = claims["sub_profile"]
+            if not isinstance(profile, str) or profile in REJECTED_SUB_PROFILES:
+                raise InvalidToken("agent or malformed sub_profile refused")

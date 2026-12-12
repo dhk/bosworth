@@ -11,6 +11,7 @@ Only RSA signing keys usable with RS256 are kept. Anything else in the JWKS is i
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -63,16 +64,29 @@ def parse_jwks(document: Mapping[str, Any]) -> dict[str, Any]:
     return keys
 
 
-def http_fetcher(url: str, *, timeout: float = FETCH_TIMEOUT) -> JwksFetcher:
-    """Fetch a JWKS over HTTPS with a short timeout and a size cap; no redirects."""
+def http_fetcher(
+    url: str,
+    *,
+    timeout: float = FETCH_TIMEOUT,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> JwksFetcher:
+    """Fetch a JWKS with a short timeout and no redirects, reading at most
+    ``MAX_JWKS_BYTES`` before giving up. ``transport`` exists for tests."""
 
     async def fetch() -> Mapping[str, Any]:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            response = await client.get(url, headers={"Accept": "application/json"})
+        async with (
+            httpx.AsyncClient(
+                timeout=timeout, follow_redirects=False, transport=transport
+            ) as client,
+            client.stream("GET", url, headers={"Accept": "application/json"}) as response,
+        ):
             response.raise_for_status()
-            if len(response.content) > MAX_JWKS_BYTES:
-                raise ValueError("JWKS response too large")
-            document = response.json()
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body += chunk
+                if len(body) > MAX_JWKS_BYTES:  # stop reading at the cap
+                    raise ValueError("JWKS response too large")
+        document = json.loads(body)
         if not isinstance(document, dict):
             raise ValueError("JWKS is not a JSON object")
         return document

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
+import httpx
 import pytest
 
-from bosworth.auth.keys import JwksKeySource, parse_jwks
+from bosworth.auth.keys import MAX_JWKS_BYTES, JwksKeySource, http_fetcher, parse_jwks
 from bosworth.auth.ratelimit import PrincipalRateLimiter
 from tests._issuer import FakeClock, SigningKey
 
@@ -63,3 +65,52 @@ def test_rate_limiter_bounds_its_table():
 def test_rate_limiter_refuses_zero():
     with pytest.raises(ValueError):
         PrincipalRateLimiter(0)
+
+
+# ---- JWKS fetch (Copilot review on PR 15: cap enforced while reading) ----------------
+
+
+class CountingStream(httpx.AsyncByteStream):
+    """Yields 64 KiB chunks forever and counts how many were read."""
+
+    def __init__(self) -> None:
+        self.chunks_read = 0
+
+    async def __aiter__(self):
+        while True:
+            self.chunks_read += 1
+            yield b" " * 65536
+
+
+def fetcher_for(handler):
+    return http_fetcher("https://issuer.example.test/jwks", transport=httpx.MockTransport(handler))
+
+
+def test_fetch_stops_reading_at_the_size_cap():
+    stream = CountingStream()
+    fetch = fetcher_for(lambda request: httpx.Response(200, stream=stream))
+    with pytest.raises(ValueError, match="too large"):
+        run(fetch())
+    assert stream.chunks_read <= MAX_JWKS_BYTES // 65536 + 1
+
+
+def test_fetch_returns_document():
+    doc = {"keys": [SigningKey().public_jwk]}
+    fetch = fetcher_for(lambda request: httpx.Response(200, content=json.dumps(doc).encode()))
+    assert run(fetch()) == doc
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, content=b"[]"),
+        httpx.Response(200, content=b"not json"),
+        httpx.Response(500, content=b"{}"),
+        httpx.Response(302, headers={"Location": "https://elsewhere.example.test/jwks"}),
+    ],
+    ids=["not-object", "not-json", "server-error", "redirect"],
+)
+def test_fetch_failures_raise(response):
+    fetch = fetcher_for(lambda request: response)
+    with pytest.raises((ValueError, httpx.HTTPError)):
+        run(fetch())

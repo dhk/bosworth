@@ -8,6 +8,8 @@ import hmac
 import json
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
 from starlette.testclient import TestClient
 
 from bosworth.app import create_app
@@ -313,6 +315,60 @@ def test_rotation_before_refetch_window_denies_new_key(client, issuer, clock):
     assert post_mcp(client, issuer.token()).status_code == 401  # refetch not yet allowed
     clock.advance(60)
     assert post_mcp(client, issuer.token()).status_code == 200
+
+
+# Copilot review on PR 15: odd but validly signed tokens are refused with 401, never 500.
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"exp": 1e999},
+        {"exp": float("nan")},
+        {"nbf": float("inf")},
+        {"iat": float("nan")},
+        {"exp": True},
+        {"exp": "9999999999"},
+        {"sub_profile": ["ai_agent"]},
+        {"sub_profile": {"kind": "ai_agent"}},
+        {"sub_profile": 1},
+        {"sub_profile": None},
+    ],
+    ids=repr,
+)
+def test_malformed_signed_claims_get_401(client, issuer, claims):
+    assert_challenge(post_mcp(client, issuer.token(**claims)), error="invalid_token")
+
+
+def test_ordinary_sub_profile_is_allowed(client, issuer):
+    assert post_mcp(client, issuer.token(sub_profile="user")).status_code == 200
+
+
+def test_null_typ_gets_401(client, issuer):
+    header = {"alg": "RS256", "kid": issuer.active.kid, "typ": None}
+    signing_input = (
+        b64url(json.dumps(header).encode()) + "." + b64url(json.dumps(issuer.claims()).encode())
+    )
+    signature = issuer.active.private.sign(
+        signing_input.encode(), padding.PKCS1v15(), hashes.SHA256()
+    )
+    token = f"{signing_input}.{b64url(signature)}"
+    assert_challenge(post_mcp(client, token), error="invalid_token")
+
+
+@pytest.mark.parametrize("spaces", [1, 2, 3])
+def test_bearer_allows_one_or_more_spaces(client, issuer, spaces):
+    value = "Bearer" + " " * spaces + issuer.token()
+    response = client.post("/mcp", json=INITIALIZE, headers={**MCP_HEADERS, "Authorization": value})
+    assert response.status_code == 200
+
+
+def test_unexpected_verifier_error_is_401_not_500(client, monkeypatch):
+    from bosworth.auth.verifier import JwtVerifier
+
+    async def boom(self, token):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(JwtVerifier, "verify", boom)
+    assert_challenge(post_mcp(client, "abc.def.ghi"), error="invalid_token")
 
 
 # ---- AT-B3: scope -------------------------------------------------------------------

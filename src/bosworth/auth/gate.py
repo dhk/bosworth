@@ -70,7 +70,9 @@ class BearerGate:
         if len(values) > 1:
             await self._unauthorized(send, error="invalid_request")
             return
+        # RFC 6750: credentials = "Bearer" 1*SP b64token
         scheme, _, token = values[0].decode("latin-1").partition(" ")
+        token = token.lstrip(" ")
         if scheme.lower() != "bearer" or not token:
             await self._unauthorized(send, error="invalid_token")
             return
@@ -79,6 +81,10 @@ class BearerGate:
             access = await self._verifier.verify(token)
         except InvalidToken as exc:
             logger.info("bearer token refused: %s", exc)  # never logs the token
+            await self._unauthorized(send, error="invalid_token")
+            return
+        except Exception:  # fail closed: an unexpected error is a refusal, not a 500
+            logger.exception("bearer token check failed unexpectedly")
             await self._unauthorized(send, error="invalid_token")
             return
 
