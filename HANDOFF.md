@@ -2,8 +2,7 @@
 
 ## Current state — 2026-12-12
 
-**Active branch:** `feat/pr1-skeleton` (PR 1, stacked on the design baseline
-branch `docs/mvp-design-baseline-v0.1`, PR #13, which is stacked on PR #12)
+**Active branch:** `feat/pr2-inbound-auth` (PR 2, draft, against `main`)
 **Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
 
 The [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) answers the handover
@@ -17,12 +16,19 @@ The owner approved the baseline on 2026-12-12 (decisions D1–D17, design
 §16.1). PR 1 adds the skeleton: `pyproject.toml` and `uv.lock` (Python 3.12,
 `mcp==2.3.0`), CI (ruff, pytest, pip-audit, gitleaks history scan), a
 fail-closed configuration loader with production startup refusal (AT-B5),
-`GET /healthz`, and the root MIT `LICENSE` (D13). There is still no MCP
-endpoint, auth, database or source access.
+`GET /healthz`, and the root MIT `LICENSE` (D13). PRs #12, #13 and #14 (PR 1)
+were merged into `main` on 2026-12-12; nothing is deployed.
 
-**Next task:** owner reviews draft PR 1. After it, PR 2 (inbound auth: JWT
-verifier, local test issuer, protected-resource metadata, challenges, scope
-check, rate limit; design §17).
+PR 2 adds inbound sign-in (design §5): `/mcp` (MCP SDK stateless streamable
+HTTP, no tools yet) behind a bearer gate with an RS256 JWT verifier, JWKS
+caching with a once-a-minute refetch limit, protected-resource metadata,
+401/403 challenges, query-string token refusal and a per-principal rate limit.
+Tests use a local test issuer with its own RSA keys (AT-B1–B3, AT-F6). No
+AuthKit account or real credentials are used. New settings:
+`BOSWORTH_JWKS_URL` (required with `authkit_jwks`) and
+`BOSWORTH_RATE_LIMIT_PER_MINUTE` (default 60).
+
+**Next task:** owner reviews draft PR 2. After it, PR 3 (design §17).
 
 **Completion criterion for the baseline (met 2026-12-12):** Gate A in the design baseline —
 owner approval, and README, HANDOFF and the baseline agreeing on promise,

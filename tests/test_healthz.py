@@ -28,5 +28,6 @@ def test_healthz_get_only(good_env):
     assert client(good_env).post("/healthz").status_code == 405
 
 
-def test_no_mcp_endpoint_yet(good_env):
-    assert client(good_env).get("/mcp").status_code == 404
+def test_mcp_endpoint_requires_sign_in(good_env):
+    # Fails before any key lookup, so no JWKS fetch happens.
+    assert client(good_env).get("/mcp").status_code == 401

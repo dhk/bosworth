@@ -12,6 +12,9 @@ Rules:
 * In production, the process refuses to start if the test-verifier flag is set, the
   verifier is not a registered production verifier, the issuer or resource URL is
   missing, or either URL is not ``https://``.
+* With the ``authkit_jwks`` verifier, ``BOSWORTH_JWKS_URL`` is required (https in
+  production). Bosworth does not guess the issuer's JWKS location.
+* ``BOSWORTH_RATE_LIMIT_PER_MINUTE`` caps requests per principal (default 60).
 * The resource URL is the canonical MCP endpoint: ``<scheme>://<host>/mcp`` with no
   trailing slash, query, fragment or user info. The same string later becomes the
   protected-resource ``resource``, the expected ``aud`` and the SDK's
@@ -41,6 +44,8 @@ REGISTERED_VERIFIERS: frozenset[str] = PRODUCTION_VERIFIERS | TEST_VERIFIERS
 DEFAULT_VERIFIER = "authkit_jwks"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
+DEFAULT_RATE_LIMIT_PER_MINUTE = 60
+MAX_RATE_LIMIT_PER_MINUTE = 100_000
 MCP_PATH = "/mcp"
 
 _FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
@@ -62,6 +67,8 @@ class Settings:
     verifier: str
     host: str
     port: int
+    jwks_url: str | None = None
+    rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
 
     @property
     def is_production(self) -> bool:
@@ -148,6 +155,26 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             "BOSWORTH_RESOURCE_URL", resource_url, require_https=production, path=MCP_PATH
         )
 
+    jwks_url = source.get("BOSWORTH_JWKS_URL", "").strip() or None
+    if verifier == "authkit_jwks" and jwks_url is None:
+        problems.append("BOSWORTH_JWKS_URL is required for the authkit_jwks verifier")
+    if jwks_url is not None:
+        problems += _check_url("BOSWORTH_JWKS_URL", jwks_url, require_https=production, path=None)
+
+    rate_limit = DEFAULT_RATE_LIMIT_PER_MINUTE
+    raw_rate = source.get("BOSWORTH_RATE_LIMIT_PER_MINUTE")
+    if raw_rate is not None:
+        try:
+            rate_limit = int(raw_rate)
+        except ValueError:
+            problems.append("BOSWORTH_RATE_LIMIT_PER_MINUTE must be an integer")
+        else:
+            if not 1 <= rate_limit <= MAX_RATE_LIMIT_PER_MINUTE:
+                problems.append(
+                    "BOSWORTH_RATE_LIMIT_PER_MINUTE must be between 1 and "
+                    f"{MAX_RATE_LIMIT_PER_MINUTE}"
+                )
+
     host = source.get("BOSWORTH_HOST", DEFAULT_HOST).strip() or DEFAULT_HOST
     port = DEFAULT_PORT
     raw_port = source.get("BOSWORTH_PORT")
@@ -170,4 +197,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         verifier=verifier,
         host=host,
         port=port,
+        jwks_url=jwks_url,
+        rate_limit_per_minute=rate_limit,
     )

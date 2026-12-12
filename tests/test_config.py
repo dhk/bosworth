@@ -77,7 +77,7 @@ def test_missing_issuer_or_resource_refused(good_env, name, missing):
     assert f"{name} is required" in problems_for(good_env)
 
 
-@pytest.mark.parametrize("name", ["BOSWORTH_ISSUER", "BOSWORTH_RESOURCE_URL"])
+@pytest.mark.parametrize("name", ["BOSWORTH_ISSUER", "BOSWORTH_RESOURCE_URL", "BOSWORTH_JWKS_URL"])
 def test_http_refused_in_production(good_env, name):
     good_env[name] = good_env[name].replace("https://", "http://")
     assert f"{name} must use https in production" in problems_for(good_env)
@@ -165,3 +165,37 @@ def test_malformed_url_reported_not_raised(good_env, name, url):
 def test_near_miss_resource_urls_refused(good_env, url, expected):
     good_env["BOSWORTH_RESOURCE_URL"] = url
     assert any(expected in p for p in problems_for(good_env))
+
+
+# ---- PR 2: JWKS URL and rate limit ---------------------------------------------------
+
+
+def test_jwks_url_required_for_authkit(good_env):
+    del good_env["BOSWORTH_JWKS_URL"]
+    assert "BOSWORTH_JWKS_URL is required for the authkit_jwks verifier" in problems_for(good_env)
+
+
+def test_jwks_url_not_required_for_local_test(good_env):
+    del good_env["BOSWORTH_JWKS_URL"]
+    good_env.update(BOSWORTH_ENV="test", BOSWORTH_VERIFIER="local_test")
+    assert load_settings(good_env).jwks_url is None
+
+
+@pytest.mark.parametrize(
+    "url", ["https://auth.example.test/jwks?x=1", "https://u@auth.example.test/jwks", "jwks"]
+)
+def test_bad_jwks_url_refused(good_env, url):
+    good_env["BOSWORTH_JWKS_URL"] = url
+    assert any(p.startswith("BOSWORTH_JWKS_URL") for p in problems_for(good_env))
+
+
+def test_rate_limit_default_and_override(good_env):
+    assert load_settings(good_env).rate_limit_per_minute == 60
+    good_env["BOSWORTH_RATE_LIMIT_PER_MINUTE"] = "120"
+    assert load_settings(good_env).rate_limit_per_minute == 120
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "100001", "ten", ""])
+def test_bad_rate_limit_refused(good_env, value):
+    good_env["BOSWORTH_RATE_LIMIT_PER_MINUTE"] = value
+    assert any(p.startswith("BOSWORTH_RATE_LIMIT_PER_MINUTE") for p in problems_for(good_env))

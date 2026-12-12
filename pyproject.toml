@@ -8,6 +8,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Dave Holmes-Kinsella" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx>=0.28",
     # Pinned exactly: 2.3.0 is past advisory GHSA-w4fh-qvv9-3v23 (design §4).
     "mcp==2.3.0",
 ]
@@ -17,7 +18,6 @@ bosworth = "bosworth.__main__:main"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28",
     "pip-audit>=2.9",
     "pytest>=8.4",
     "ruff>=0.14",

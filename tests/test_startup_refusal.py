@@ -40,6 +40,9 @@ UNSAFE_PRODUCTION_CONFIGS = {
     "malformed resource": {"BOSWORTH_RESOURCE_URL": "https://[broken/mcp"},
     "bad resource port": {"BOSWORTH_RESOURCE_URL": "https://bosworth.example.test:bad/mcp"},
     "empty query delimiter": {"BOSWORTH_RESOURCE_URL": "https://bosworth.example.test/mcp?"},
+    "missing JWKS URL": {"BOSWORTH_JWKS_URL": None},
+    "http JWKS URL": {"BOSWORTH_JWKS_URL": "http://auth.example.test/oauth2/jwks"},
+    "bad rate limit": {"BOSWORTH_RATE_LIMIT_PER_MINUTE": "0"},
 }
 
 
