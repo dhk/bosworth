@@ -76,18 +76,36 @@ def _flag_is_set(value: str | None) -> bool:
 
 
 def _check_url(name: str, value: str, *, require_https: bool, path: str | None) -> list[str]:
-    problems: list[str] = []
-    parts = urlsplit(value)
+    """Return every problem with ``value``; never raises.
+
+    Checks the raw string as well as the parsed parts, because ``urlsplit`` silently
+    drops some characters (tabs, newlines) and treats empty delimiters (``?``, ``#``,
+    ``@``) as absent.
+    """
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return [f"{name} must not contain whitespace or control characters"]
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return [f"{name} is not a valid URL"]
     if parts.scheme not in ("https", "http"):
-        problems.append(f"{name} must be an absolute http(s) URL")
-        return problems
+        return [f"{name} must be an absolute http(s) URL"]
+
+    problems: list[str] = []
     if require_https and parts.scheme != "https":
         problems.append(f"{name} must use https in production")
     if not parts.hostname:
         problems.append(f"{name} must include a host")
-    if parts.username or parts.password:
+    if "@" in parts.netloc:
         problems.append(f"{name} must not include user info")
-    if parts.query or parts.fragment:
+    try:
+        port = parts.port
+    except ValueError:
+        problems.append(f"{name} has an invalid port")
+    else:
+        if port == 0 or parts.netloc.endswith(":"):
+            problems.append(f"{name} has an invalid port")
+    if "?" in value or "#" in value:
         problems.append(f"{name} must not include a query or fragment")
     if path is not None and parts.path != path:
         problems.append(f"{name} path must be exactly {path} (no trailing slash)")

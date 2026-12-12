@@ -120,3 +120,48 @@ def test_bad_port_refused(good_env, port):
 def test_all_problems_reported_together():
     problems = problems_for({"BOSWORTH_TEST_VERIFIER": "1", "BOSWORTH_VERIFIER": "nope"})
     assert len(problems) >= 4
+
+
+# Gaps found in review of PR 14 (Copilot): each must be a reported problem, not a pass
+# or a crash.
+
+
+@pytest.mark.parametrize("name", ["BOSWORTH_ISSUER", "BOSWORTH_RESOURCE_URL"])
+@pytest.mark.parametrize("port", [":bad", ":65536", ":0", ":", ":-1"])
+def test_invalid_port_refused(good_env, name, port):
+    host = "auth.example.test" if name == "BOSWORTH_ISSUER" else "bosworth.example.test"
+    good_env[name] = good_env[name].replace(host, host + port)
+    assert f"{name} has an invalid port" in problems_for(good_env)
+
+
+def test_valid_explicit_port_accepted(good_env):
+    good_env["BOSWORTH_RESOURCE_URL"] = "https://bosworth.example.test:8443/mcp"
+    assert load_settings(good_env).resource_url == "https://bosworth.example.test:8443/mcp"
+
+
+@pytest.mark.parametrize("name", ["BOSWORTH_ISSUER", "BOSWORTH_RESOURCE_URL"])
+@pytest.mark.parametrize("url", ["https://[broken/mcp", "https://[::1/mcp", "https://]x[/mcp"])
+def test_malformed_url_reported_not_raised(good_env, name, url):
+    good_env[name] = url
+    good_env["BOSWORTH_TEST_VERIFIER"] = "1"
+    problems = problems_for(good_env)
+    assert f"{name} is not a valid URL" in problems
+    assert any("BOSWORTH_TEST_VERIFIER" in p for p in problems)  # other problems kept
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://@bosworth.example.test/mcp", "must not include user info"),
+        ("https://:@bosworth.example.test/mcp", "must not include user info"),
+        ("https://bosworth.example.test/mcp?", "must not include a query or fragment"),
+        ("https://bosworth.example.test/mcp#", "must not include a query or fragment"),
+        ("https://bosworth.exam\nple.test/mcp", "whitespace or control characters"),
+        ("https://bosworth.example.test/m\tcp", "whitespace or control characters"),
+        ("https://bosworth.example.test/mcp\x00", "whitespace or control characters"),
+        ("https://bosworth.example .test/mcp", "whitespace or control characters"),
+    ],
+)
+def test_near_miss_resource_urls_refused(good_env, url, expected):
+    good_env["BOSWORTH_RESOURCE_URL"] = url
+    assert any(expected in p for p in problems_for(good_env))

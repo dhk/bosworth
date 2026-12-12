@@ -37,6 +37,9 @@ UNSAFE_PRODUCTION_CONFIGS = {
     "missing issuer": {"BOSWORTH_ISSUER": None},
     "missing resource": {"BOSWORTH_RESOURCE_URL": None},
     "http resource": {"BOSWORTH_RESOURCE_URL": "http://bosworth.example.test/mcp"},
+    "malformed resource": {"BOSWORTH_RESOURCE_URL": "https://[broken/mcp"},
+    "bad resource port": {"BOSWORTH_RESOURCE_URL": "https://bosworth.example.test:bad/mcp"},
+    "empty query delimiter": {"BOSWORTH_RESOURCE_URL": "https://bosworth.example.test/mcp?"},
 }
 
 
@@ -48,6 +51,7 @@ def test_production_refuses_to_start(command, overrides):
     result = run_cli(overrides, command)
     assert result.returncode == 2
     assert "refusing to start" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_production_with_env_unset_refuses_test_verifier():
