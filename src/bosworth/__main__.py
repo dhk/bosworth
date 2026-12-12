@@ -14,14 +14,18 @@ from bosworth.config import ConfigError, Settings, load_settings
 EXIT_CONFIG_ERROR = 2
 
 
+def _refuse(exc: ConfigError) -> SystemExit:
+    print("bosworth: refusing to start, invalid configuration:", file=sys.stderr)
+    for problem in exc.problems:
+        print(f"  - {problem}", file=sys.stderr)
+    return SystemExit(EXIT_CONFIG_ERROR)
+
+
 def _load_or_exit() -> Settings:
     try:
         return load_settings()
     except ConfigError as exc:
-        print("bosworth: refusing to start, invalid configuration:", file=sys.stderr)
-        for problem in exc.problems:
-            print(f"  - {problem}", file=sys.stderr)
-        raise SystemExit(EXIT_CONFIG_ERROR) from None
+        raise _refuse(exc) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,8 +46,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from bosworth.app import create_app
 
+    try:
+        app = create_app(settings)
+    except ConfigError as exc:
+        raise _refuse(exc) from None
+
     uvicorn.run(
-        create_app(settings),
+        app,
         host=settings.host,
         port=settings.port,
         proxy_headers=False,

@@ -18,8 +18,9 @@ the adaptor layer. The durable product is the continuity layer.
 ## Status
 
 Bosworth's design baseline is approved and implementation has started. The
-code so far is a skeleton (configuration checks and a health endpoint); no
-MCP endpoint or supported client integration exists yet. Three kinds of evidence exist and should not be confused:
+code so far has configuration checks, a health endpoint and a signed-in `/mcp`
+endpoint tested against a local test issuer only; no tools, no live issuer and
+no supported client integration exist yet. Three kinds of evidence exist and should not be confused:
 
 | Evidence | What it shows | What it does not show |
 |---|---|---|
@@ -31,7 +32,8 @@ MCP endpoint or supported client integration exists yet. Three kinds of evidence
 - [x] Minimal Session Event Registry v0.1 specified (independent experiment)
 - [x] MVP development handover prepared
 - [x] [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) approved by the owner (2026-12-12)
-- [ ] Skeleton: CI, locked dependencies, fail-closed configuration, `/healthz` (PR 1)
+- [x] Skeleton: CI, locked dependencies, fail-closed configuration, `/healthz` (PR 1)
+- [ ] Inbound sign-in: JWT verifier, metadata, challenges, scope, rate limit (PR 2)
 - [ ] Authenticated remote MCP server reachable from an existing AI client
 - [ ] Read-only Drive, Todoist and GitHub adapters
 - [ ] Evidence-backed work-trail recovery and context assembly pass the
@@ -133,6 +135,7 @@ rules; see `src/bosworth/config.py`. A local check:
 BOSWORTH_ENV=development \
 BOSWORTH_ISSUER=http://127.0.0.1:9000 \
 BOSWORTH_RESOURCE_URL=http://127.0.0.1:8080/mcp \
+BOSWORTH_JWKS_URL=http://127.0.0.1:9000/oauth2/jwks \
 uv run bosworth check-config
 ```
 

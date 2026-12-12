@@ -7,6 +7,7 @@ GOOD_PRODUCTION_ENV = {
     "BOSWORTH_VERIFIER": "authkit_jwks",
     "BOSWORTH_ISSUER": "https://auth.example.test",
     "BOSWORTH_RESOURCE_URL": "https://bosworth.example.test/mcp",
+    "BOSWORTH_JWKS_URL": "https://auth.example.test/oauth2/jwks",
 }
 
 
