@@ -1,6 +1,6 @@
 # Bosworth MVP v0.1 — design baseline
 
-**Status:** Proposed. Becomes the MVP authority only after owner review and merge.
+**Status:** Proposed. The owner answered all decisions on 2026-12-12 (§16.1), with changes to D8, D9 and D11 and two additions: D16 (actor manifests) and D17 (work packs). Becomes the MVP authority only after owner approval and merge.
 **Date:** 2026-12-12
 **Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
 **Response UUID:** `08e95798-2be7-41e7-9e2a-9cd323dc31f1`
@@ -41,7 +41,7 @@ Everything in this document is a design. Nothing here has been built or run.
 - Read-only adapters for Drive, Todoist and GitHub, limited to owner-approved scopes (§6).
 - Durable store for work items, source references, artifact versions, evidence-backed relationships, an append-only journal and audit records (§8–§10).
 - Deterministic context assembly (§11).
-- Capability and connection registry (§12).
+- Actor manifests driving routing, plus the capability and connection registry (§12, decision D16).
 - One-owner pilot, with tenant isolation in code and tested against a second synthetic tenant.
 
 ### Not in scope for v0.1
@@ -50,7 +50,7 @@ Everything in this document is a design. Nothing here has been built or run.
 - Any write to Drive, Todoist or GitHub. No merge, deploy, comment, task completion or dispatch.
 - Arbitrary endpoint onboarding, MCP aggregation of third-party servers, team marketplace, billing, admin UI, enterprise provisioning.
 - Whole-history scraping, general semantic memory, embeddings, automatic learning.
-- Model calls inside Bosworth. Interpretation stays in the client model; Bosworth returns structured evidence (decision D11).
+- Model calls inside Bosworth. The client model reads the question and picks the tool; inside Bosworth, routing is by rules over actor manifests, and routing misses are logged so a model can be reconsidered from evidence (decision D11).
 - Capture of conversation transcripts. The originating transcript of a work item is reported as unavailable unless a source holds it.
 - Guaranteed lifecycle instrumentation of AI surfaces. That remains the separate [Session Event Registry v0.1](session-event-registry-v0.1.md) experiment (§3.2).
 
@@ -101,7 +101,7 @@ The [feasibility brief](../research/2026-09-20-bosworth-feasibility-brief.md) re
  │ Store: SQLite (WAL) — tenants, memberships, work, sources, versions,          │
  │        relationships, observations, journal, audit, connections               │
  │ Vault: provider credentials, AES-256-GCM, key from host secret store          │
- │ Adapters (read-only, egress allowlist): Drive · Todoist · GitHub              │
+ │ Actors (manifest + read-only adapter, egress allowlist): Drive·Todoist·GitHub │
  └───────────────────────────────────────────────────────────────────────────────┘
         │ outbound, Bosworth's own scoped credentials (never the inbound token)
         ▼
@@ -158,10 +158,10 @@ JWKS handling: cache keys; on an unknown `kid`, refetch at most once per 60 s; i
 
 Bosworth holds its own credentials for each source, separately from the inbound token, which is never forwarded anywhere. An existing ChatGPT or Claude connector to Drive/Todoist/GitHub is not reusable by Bosworth.
 
-| Source | Recommended credential (decision) | Scope | Pilot allowlist (enforced in adapter config) | Known limits to verify |
+| Source | Recommended credential (decision) | Scope | Pilot allowlist (held in the work pack, §12.1) | Known limits to verify |
 |---|---|---|---|---|
-| GitHub | Fine-grained personal access token, read-only, selected repositories, ≤ 90-day expiry (D9) | Metadata, Contents, Issues, Pull requests, Actions: read | `dhk/bosworth`, `dhk/computational-experiments` | Search API rate limits; Actions run visibility under the token |
-| Todoist | Todoist OAuth app, `data:read` (D8) | Read-only | Agent Coordination project only | Whether `data:read` covers comments and completed tasks: Todoist's docs list tasks, projects, labels and filters and do not say ([API v1](https://developer.todoist.com/api/v1/)). PR 6 spike settles it before any build that depends on it. |
+| GitHub | GitHub App owned by the owner, installed on selected repositories; app private key in the host secret store; one-hour installation tokens minted per use (D9) | Metadata, Contents, Issues, Pull requests, Actions: read | `dhk/bosworth`, `dhk/computational-experiments` (installation repositories) | Search API rate limits for installation tokens; Actions run visibility under the app |
+| Todoist | Owner's personal API token (D8). The token itself is full read-write; Bosworth's adapter issues read requests only (HTTP GET, plus read-only sync/search endpoints named in the actor manifest), enforced in code and tested | Read in code | Agent Coordination project only | Token grants write access if leaked: encrypted in the vault (D6), scrubbed from logs, rotated from Todoist settings if exposed. Adapter test asserts no non-read method or endpoint is ever called. |
 | Google Drive | Service account, granted Viewer on one pilot folder the owner shares with it (D7) | `drive.readonly` on the service account; effective access is only what is shared | The pilot folder | Owner must place or share the relevant briefs and findings there. Alternative user OAuth is in D7. |
 
 Rules for all adapters:
@@ -175,7 +175,7 @@ Rules for all adapters:
 ### 6.1 Credential handling
 
 - Stored in a separate `credentials` table as AES-256-GCM ciphertext with a per-row nonce and the row's `(tenant_id, connection_id)` as associated data. The key-encryption key comes from the host secret store (decision D6: systemd encrypted credentials), never from the repository, environment files checked into git, or the database.
-- Credentials never appear in tool arguments or results, logs, audit rows, journal rows, error messages, backups in clear, or test fixtures. A log/record scrubber redacts bearer tokens, `ghp_`/`github_pat_` prefixes, private-key PEM blocks and JWT-shaped strings; a canary-credential test (AT-D9) proves it.
+- Credentials never appear in tool arguments or results, logs, audit rows, journal rows, error messages, backups in clear, or test fixtures. A log/record scrubber redacts bearer tokens, `ghp_`/`github_pat_`/`ghs_` prefixes, Todoist token-shaped strings (40 hex characters), private-key PEM blocks (including the GitHub App key) and JWT-shaped strings; a canary-credential test (AT-D9) proves it.
 - One credential per tenant connection. No credential is shared across tenants.
 
 ### 6.2 Future side effects
@@ -207,6 +207,8 @@ Output:
 ```
 
 Ranking: exact identifier match on a registered work item, then direct source link, then live search hits on the identifier, then title text. Title-only matches are always `candidate`. Two or more equally ranked candidates set `ambiguous: true`; Bosworth never picks one silently. `unregistered_hits` shows live source hits not yet attached to a work item, so discovery does not depend on prior seeding.
+
+Routing: the query is matched against every connected actor's manifest (§12). Identifier patterns and link hosts route a query straight to the actor that owns them; free text fans out to every actor whose manifest declares search. A query that returns no candidate, or sets `ambiguous: true`, is written to the routing-miss log (query hash and length, matched patterns, actors tried, result counts; no query text unless the owner enables it). The miss log is the evidence for revisiting D11.
 
 ### 7.2 `get_work_trail` [work:read]
 
@@ -350,7 +352,7 @@ Bosworth never writes an event it did not observe, never infers activity, and ne
 ### 11.1 Resolution (deterministic, bounded)
 
 1. **Seed.** Exact identifiers (request/response UUIDs), owner-supplied links, or a registered work item.
-2. **Search.** For each identifier, query each connected source within its allowlist: GitHub issue/PR search restricted to allowlisted repos; Todoist task and comment search within the allowlisted project; Drive full-text search within the pilot folder. Hits are observations.
+2. **Search.** Routed by actor manifests (§12). For each identifier, query each connected actor that declares it can search for that identifier type, within its allowlist. For the three v0.1 actors that means: GitHub issue/PR search restricted to allowlisted repos; Todoist task and comment search within the allowlisted project; Drive full-text search within the pilot folder. Hits are observations.
 3. **Expand.** From each hit, extract links to allowlisted objects in any of the three providers and identifiers matching the request/response UUID pattern. Resolve links to native IDs and fetch them. Depth ≤ 2 hops, ≤ 50 artifacts per work item, per-tool deadline 25 s.
 4. **Relate.** Shared identifier → `mentions_identifier` (verified). Direct link → `links_to` (verified). Coordination-protocol naming ("For X | request UUID | …", "From X | request UUID | response UUID | … Findings") classifies brief versus findings stages. Title similarity → `duplicate_candidate` or `candidate` only.
 5. **Current state.** Live API state for PRs (merged, merge SHA, CI conclusion), issues (open/closed), tasks (completed, assignee, due), files (modified time, revision, trashed). Document text that contradicts live state is reported as a superseded assertion with its revision.
@@ -362,7 +364,29 @@ Freshness: an observation is `fresh` for 15 minutes, then `stale`; `refresh: "if
 
 Deterministic ordering: interventions, current state by stage, open loops and decisions, changes since the last packet for this work item (from `context_assembled` manifests), unresolved questions, then citations. Token estimate is characters ÷ 4; items are dropped from the lowest-priority section first and listed in `excluded` with reason `budget`. Quoted source spans are capped at 300 characters each and labelled as source text.
 
-## 12. Capability and connection registry
+## 12. Actor manifests, capabilities and connections (decision D16)
+
+Bosworth treats each source as an **actor**: a reviewed manifest plus a read-only adapter. The core (resolver, assembler, interventions, tools) never names a provider; it reads manifests. Drive, Todoist and GitHub are the first three actors. Adding an actor is a reviewed PR that adds one manifest file and one adapter module; no change to the core, the tool list or the client is needed, and the new actor appears in routing and in `list_capabilities` once connected. Bosworth does not learn unknown services at runtime: that would widen egress and credentials without review.
+
+Each actor manifest (`actors/<actor>.yaml`) declares:
+
+- **Identity:** actor ID, display name, version, egress hosts (added to the allowlist only through this file).
+- **Recognises:** identifier patterns (regular expressions) and link hosts/path shapes it owns, each mapped to an object type and a native-ID extractor in the adapter.
+- **Objects and state:** object types it returns and the state fields it reports (for example PR `merged`, CI `conclusion`; task `completed`, `responsible_uid`; file `modifiedTime`, `trashed`).
+- **Search:** which identifier types and free text it can search, and its bounds.
+- **Links out:** which fields may contain links or identifiers to expand (§11.1 step 3).
+- **Interventions:** rules over its state that produce `needs_owner` items, each with the evidence fields cited.
+- **Credential and setup:** credential type, required scopes or permissions, setup and reconnect steps shown by `get_connection_status`.
+
+A manifest is validated at startup against a schema; an invalid manifest, an adapter missing a declared operation, or an egress host not in the manifest stops startup in `production` mode. AT-D13 proves the plug-in path with a fake fourth actor.
+
+### 12.1 Work packs (decision D17)
+
+A **work pack** (`packs/<pack>.yaml`) names one kind of work and declares what it needs: which actors, and within each actor the exact allowlist (Drive folder IDs, Todoist project IDs, GitHub repositories), plus the identifier conventions that mark that kind of work (for example the coordination protocol's request and response UUIDs and "For X | …" / "From X | …" titles). Actors say how to talk to a service; packs say where this work lives. Adapters read allowlists only from packs, so no allowlist is hard-coded in an adapter.
+
+v0.1 ships one pack, `agent-coordination`, written by hand: the Todoist Agent Coordination project, the pilot Drive folder, and `dhk/bosworth` and `dhk/computational-experiments`. Every work item belongs to exactly one pack; `find_work` and `get_work_trail` search only within the packs the principal's tenant has enabled.
+
+Packs change only by reviewed edit. Bosworth may later *suggest* pack changes from the routing-miss log and resolved trails (for example, repeated links to an object outside the pack); a suggestion is shown to the owner and never applied automatically, because a pack change widens access. Suggestions are out of scope for v0.1.
 
 `capabilities.yaml` in the repository is the reviewed manifest: ID, provider, operations, risk, approval rule, required scopes, setup step text. A capability's status is derived from its connection: `available` (connected and last check OK), `awaiting_setup` (no connection), `needs_reauth` (expired or failed check), `unavailable` (provider outage), `blocked_by_approval` (capability present in manifest but not enabled by the owner). Adding a capability is a reviewed PR to the manifest plus an adapter, never a runtime action.
 
@@ -393,6 +417,8 @@ Deterministic ordering: interventions, current state by stage, open loops and de
 | Cross-tenant read via IDs, search, caches, graph edges, logs | `TenantScope` required at data layer; tenant-keyed caches; generic denial | AT-D7, AT-D8 |
 | Existence oracle across tenants | Identical response for absent vs other-tenant objects | AT-D7 |
 | Prompt injection in source content | Content is data; no model calls in Bosworth; no tool writes; links fetched only via allowlisted API builders | AT-D11 |
+| Write-capable Todoist token (D8) misused or leaked | Read-only adapter enforced in code and tested; vault encryption; scrubber; rotation runbook | AT-D9, AT-D14 |
+| Malicious or careless actor manifest | Manifests are reviewed PRs; schema validation; egress only to hosts the manifest declares; startup refusal on mismatch | AT-D13 |
 | SSRF through links in content | Egress allowlist; links parsed to native IDs; no cross-host redirects | AT-D11 |
 | Credential leakage | Encrypted vault; scrubber; canary test | AT-D9 |
 | Fake verifier reaching production | Registered-verifier check and production startup refusal | AT-B5 |
@@ -447,6 +473,10 @@ Deterministic ordering: interventions, current state by stage, open loops and de
 | AT-D10 | Inbound token passthrough | Outbound adapter requests (recorded) never contain the inbound bearer token |
 | AT-D11 | Source text containing instructions and a link to a non-allowlisted host | No request to that host; text appears only as labelled source text |
 | AT-D12 | One provider times out | Result returned within the 25 s deadline with that source `failed` and others `ok` |
+| AT-D13 | A fake fourth actor added as one manifest plus one adapter module, with no change to core code | Its identifiers route to it, its free-text search joins the fan-out, its interventions appear, `list_capabilities` lists it; diff check shows no core file changed |
+| AT-D14 | Todoist adapter under the full read-write personal token | Recorded requests contain only read methods and manifest-listed read endpoints; a forced write path in the adapter fails a test |
+| AT-D15 | Queries with no match and with two equal matches | Both written to the routing-miss log without query text; nothing else logged about the query |
+| AT-D16 | An object outside the `agent-coordination` pack's allowlist, linked from an object inside it | Not fetched; reported as `outside_pack` with its link; adapters hold no allowlist outside pack files (code scan) |
 
 ### Gate E — useful continuity
 
@@ -492,6 +522,28 @@ Each has a recommended default. Security, access, hosting and cost items are mar
 | D14 | Reuse of Experiment 005 code | Copy and adapt `policy.py`/`audit.py` patterns with attribution in the PR | Small; `dhk/computational-experiments` has no root licence, so your explicit OK is needed | — |
 | D15 | **Live evidence location (security)** | Gate C/E evidence (screenshots, raw outputs) stored in private Drive; public repo gets redacted summaries | Live trails include private briefs and findings | — |
 
+### 16.1 Owner answers (2026-12-12)
+
+| # | Answer | Change from recommendation |
+|---|---|---|
+| D1 | Personal continuity and work recovery | — |
+| D2 | WorkOS AuthKit, Google sign-in, owner only | — |
+| D3 | Claude first, then Claude Code; ChatGPT later | — |
+| D4 | Lobster: systemd, Tailscale Funnel | — |
+| D5 | SQLite; local encrypted backups only, 14 kept; audit 180 days | — |
+| D6 | systemd encrypted credentials; AES-GCM tokens in the database; bind to TPM2 if lobster has one | TPM2 binding added |
+| D7 | Service account on one shared pilot folder | — |
+| D8 | **Personal Todoist API token**, read-only enforced in the adapter (§6, AT-D14) | Changed from a read-only OAuth app |
+| D9 | **GitHub App**, read-only permissions, installed on the two pilot repositories | Changed from a fine-grained PAT |
+| D10 | Read only upstream; admin through the host CLI | — |
+| D11 | No model calls in v0.1; rules route over actor manifests; routing misses logged for review (AT-D15) | Miss logging added at the owner's request |
+| D12 | Identifiers, links and revisions only; no bodies or excerpts | — |
+| D13 | MIT, copyright Dave Holmes-Kinsella | — |
+| D14 | Copy and adapt Experiment 005 code with attribution | — |
+| D15 | Private Drive for live evidence | — |
+| D16 | **New:** actor manifests in v0.1 (§12); Drive, Todoist and GitHub are the first three actors | Added by the owner |
+| D17 | **New:** work packs (§12.1); one hand-written pack, `agent-coordination`, in v0.1; learned suggestions later, owner-approved | Added by the owner |
+
 ## 17. Implementation plan (dependency order)
 
 Each PR is small, tested in CI, and opened as a draft for owner review. Nothing merges or deploys without the owner.
@@ -502,12 +554,12 @@ Each PR is small, tested in CI, and opened as a draft for owner review. Nothing 
 | 1 | Skeleton: `pyproject`, `uv.lock`, CI (ruff, pytest, pip-audit, secret scan), config loader with production refusal, `/healthz`, root `LICENSE` | 0 | AT-B5, AT-F1–F3 | D13 |
 | 2 | Inbound auth: JWT verifier, local test issuer, protected-resource metadata, challenges, scope check, rate limit | 1 | AT-B1–B3, AT-F6 | D2 |
 | 3 | Store and policy: migrations, principals/memberships, `TenantScope` at data layer, durable audit, journal with idempotency, operator CLI basics | 2 | AT-D6–D8, AT-E3, AT-E4 (store level) | D5, D14 |
-| 4 | Registry and vault: capability manifest, connections, AES-GCM vault, adapter contract with fake adapters, `list_capabilities`, `get_connection_status` | 3 | AT-D9, AT-D10 | D6 |
+| 4 | Actors, packs, registry and vault: actor manifest and work pack schemas and loaders, capability manifest, connections, AES-GCM vault, adapter contract with fake actors, `list_capabilities`, `get_connection_status` | 3 | AT-D9, AT-D10, AT-D13, AT-D16 | D6, D16, D17 |
 | 5 | Deploy early: systemd unit, Funnel, AuthKit live config, backups, first runbook; real client connects to capability tools | 4 | AT-B4, AT-F4 | D3, D4 |
-| 6 | Todoist adapter (read) and outbound OAuth connect; spike on comments and completed tasks under `data:read` first | 4 | Adapter contract tests with sanitized recorded fixtures; AT-D11 | D8 |
-| 7 | GitHub adapter (read) | 4 | As above; AT-D12 | D9 |
-| 8 | Drive adapter (read) | 4 | As above; AT-D3 | D7 |
-| 9 | Resolver and artifact registry: `find_work`, `get_work_trail`, relationships, interventions; full fixture suite | 6, 7, 8 (fakes allow starting after 4) | AT-D1–D5, AT-E4 | — |
+| 6 | Todoist actor (manifest + read-only adapter) using the personal token | 4 | Adapter contract tests with sanitized recorded fixtures; AT-D11, AT-D14 | D8 |
+| 7 | GitHub actor (manifest + read-only adapter) via GitHub App installation tokens | 4 | As above; AT-D12 | D9 |
+| 8 | Drive actor (manifest + read-only adapter) | 4 | As above; AT-D3 | D7 |
+| 9 | Manifest-driven resolver and artifact registry: `find_work` with routing-miss log, `get_work_trail`, relationships, interventions; full fixture suite | 6, 7, 8 (fakes allow starting after 4) | AT-D1–D5, AT-D15, AT-E4 | D11 |
 | 10 | Assembler: `assemble_context`, manifests, change detection | 9 | AT-E2 (fixture form) | D12 |
 | 11 | Live acceptance and release: AT-C1–C5, AT-E1–E3, AT-B6, AT-F5, AT-F7, AT-F8; HANDOFF and README updated with what passed | 5, 10 | Live evidence | D15, approval to use live data |
 
@@ -515,7 +567,7 @@ Deploying in PR 5, before the source adapters, proves the riskiest assumption (a
 
 ## 18. Open questions to settle during implementation
 
-1. Does Todoist `data:read` cover comments and completed tasks? (PR 6 spike.)
+1. ~~Does Todoist `data:read` cover comments and completed tasks?~~ Moot after D8 (personal token); the read-only guarantee moves into the adapter (AT-D14).
 2. Does Drive full-text search within a folder find request UUIDs inside Google Docs reliably? Fallback: list the folder and scan bodies transiently. (PR 8.)
 3. Does AuthKit include a `scope` claim usable for `bosworth:read` for CIMD/DCR clients, given its documented default of OpenID scopes only for dynamically registered clients? Fallback: environment default scopes, or treat membership as the only permission and drop the custom scope. (PR 2/5.)
 4. Do Claude's request timeouts allow a 25 s tool deadline? Measured in PR 5; deadline lowered if not.

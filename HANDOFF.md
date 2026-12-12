@@ -16,8 +16,8 @@ for Gates A–F, and an eleven-PR implementation plan.
 Nothing is implemented. The repository still contains no runtime, database,
 client integration or automated test.
 
-**Next task:** owner reviews the design baseline and answers decisions D1–D15
-(section 16). After approval, implementation proceeds one small, tested draft
+**Next task:** owner approves the design baseline (decisions D1–D17 answered 2026-12-12, design §16.1).
+After approval, implementation proceeds one small, tested draft
 PR at a time, starting with PR 1 (skeleton, CI and fail-closed configuration).
 
 **Completion criterion for the baseline:** Gate A in the design baseline —
@@ -30,8 +30,8 @@ live-data access, spending, or dispatching other agents.
 ### Watch points
 
 1. Experiment 005 is test-only authorization evidence, not completed OAuth.
-2. Whether Todoist `data:read` covers comments and completed tasks is
-   unverified (design §18).
+2. The Todoist personal token (D8) can write; the adapter must stay
+   read-only, proven by AT-D14.
 3. Whether the issuer puts a usable custom scope in tokens for dynamically
    registered clients is unverified (design §18).
 4. Gate C live evidence contains private material and stays out of this
