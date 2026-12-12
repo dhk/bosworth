@@ -1,5 +1,26 @@
 # Handoff
 
+## Proposed MVP development handover — 2026-12-11
+
+Read the [Bosworth MVP development handover for Claude Duet](docs/handoffs/bosworth-mvp-development.md)
+for the proposed remote MCP service, real OAuth, scoped source integrations,
+evidence-backed work recovery, acceptance gates, and development sequence.
+
+**Next task:** Claude Duet returns a focused design-baseline PR and a
+dependency-ordered implementation plan for owner approval. This handover is
+prepared for review; publishing it does not verify agent receipt or authorize
+implementation, merging, credentials, live-data access, or deployment.
+
+The handover distinguishes the manually reconstructed work trail from an
+implemented Bosworth runtime, and Experiment 005's test-only authorization
+boundary from real OAuth. The bespoke iPhone client remains deferred.
+
+The September 12 snapshot below is retained as historical context, including
+the metadata-only Session Event Registry experiment. Its “What's next” section
+is not an instruction to skip the proposed MVP scope/design review.
+
+## Previous handoff snapshot — 2026-09-12
+
 **Last updated:** 2026-09-12  
 **Active branch:** `docs/session-event-registry-v0.1`  
 **Tracking issue:** [#1 — Establish the Session Event Registry v0.1 experiment](https://github.com/dhk/bosworth/issues/1)
