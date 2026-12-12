@@ -17,20 +17,37 @@ the adaptor layer. The durable product is the continuity layer.
 
 ## Status
 
-Bosworth is in design and feasibility testing. No service runtime or supported
-client integration exists yet.
+Bosworth is in design. No service runtime or supported client integration
+exists yet. Three kinds of evidence exist and should not be confused:
+
+| Evidence | What it shows | What it does not show |
+|---|---|---|
+| Manually reconstructed work trail (see the [MVP handover](docs/handoffs/bosworth-mvp-development.md)) | The cross-system recovery problem is real and a trail can be followed by hand | That Bosworth can recover it |
+| Experiment 005 in `dhk/computational-experiments` | An application-owned tenant authorization pattern, tested against a fake verifier | Real OAuth, client interoperability or production security |
+| This repository's design documents | Proposed contracts | Any implemented behaviour |
 
 - [x] Product hypothesis and Phase 1 boundaries defined
-- [x] Minimal Session Event Registry v0.1 specified
-- [ ] Registry service implemented
-- [ ] A client producer emits session lifecycle events
-- [ ] “Hello Bosworth” acceptance test passes end to end
-- [ ] Capability Registry contract specified
-- [ ] Artifact Registry contract specified
-- [ ] Cross-session context assembly implemented
+- [x] Minimal Session Event Registry v0.1 specified (independent experiment)
+- [x] MVP development handover prepared
+- [ ] [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) approved by the owner
+- [ ] Authenticated remote MCP server reachable from an existing AI client
+- [ ] Read-only Drive, Todoist and GitHub adapters
+- [ ] Evidence-backed work-trail recovery and context assembly pass the
+  acceptance gates in the design baseline
 
-See [issue #1](https://github.com/dhk/bosworth/issues/1) for the first
-executable milestone.
+## MVP v0.1
+
+The MVP promise:
+
+> From an existing AI client, recover my work across systems, explain its
+> current state with evidence, and identify the next action or manual
+> intervention.
+
+The [design baseline](docs/design/mvp-v0.1.md) specifies a remote HTTPS MCP
+server with real OAuth, five read-only tools, scoped read-only Drive, Todoist
+and GitHub integrations, durable storage with tenant isolation and audit
+records, measurable acceptance tests, and a dependency-ordered implementation
+plan. It is a proposal until the owner approves it.
 
 ## Phase 1
 
@@ -45,9 +62,9 @@ Phase 1 is a service/runtime exposing six related primitives:
 | Artifact Registry | What exists, which instance is canonical, and where does it live? |
 | Context Assembler | What does this interaction need to know right now? |
 
-The first implementation slice is intentionally narrower than Phase 1:
-instrument session existence and human interaction before attempting memory,
-semantic extraction, or context injection.
+MVP v0.1 implements each primitive only as far as work recovery needs; the
+[design baseline](docs/design/mvp-v0.1.md#31-phase-1-primitives-narrowed)
+gives the narrowed meaning of each.
 
 ## Architecture direction
 
@@ -72,7 +89,7 @@ risk level, approval requirements, and availability inspectable. MCP is the
 preferred adaptor protocol, but Bosworth must not depend on MCP being the only
 integration mechanism.
 
-## First experiment
+## Session Event Registry experiment
 
 [Session Event Registry v0.1](docs/design/session-event-registry-v0.1.md)
 defines a metadata-only, append-only event stream for:
@@ -84,7 +101,8 @@ defines a metadata-only, append-only event stream for:
 
 Success means another process can establish that a session existed and that a
 human interaction occurred within it. It does **not** mean Bosworth can yet
-remember, summarize, or continue that session.
+remember, summarize, or continue that session. This experiment is independent
+of MVP v0.1 and is not a prerequisite for recovering explicitly linked work.
 
 ## Privacy boundary
 
@@ -92,8 +110,9 @@ The v0.1 registry records mechanics, not conversation content. The “Hello
 Bosworth” acceptance test must prove that lifecycle events are observable while
 the event database contains neither the human message nor the assistant reply.
 
-Future transcript, memory, and context systems require separate data contracts
-and privacy policies.
+MVP v0.1 persists identifiers, links, revisions and typed facts from source
+systems, not document or message bodies. Future transcript, memory, and
+content systems require separate data contracts and privacy policies.
 
 ## Project continuity
 
@@ -103,4 +122,6 @@ decisions belong under `docs/design/`.
 
 ## License
 
-[MIT](template/LICENSE)
+Intended to be MIT. A root `LICENSE` with the copyright holder filled in is
+pending owner decision D13 in the design baseline; `template/LICENSE` still
+holds a placeholder.

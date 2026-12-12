@@ -4,6 +4,12 @@
 **Status:** Recommendation: proceed with a narrowly scoped proof of concept  
 **Decision horizon:** 6–10 week pilot
 
+> **Positioning not adopted for MVP v0.1 (2026-12-12):** this brief's
+> team-oriented capability control plane remains research. The
+> [MVP v0.1 design baseline](../design/mvp-v0.1.md#33-september-feasibility-brief)
+> targets personal work recovery and adopts only the brief's deterministic,
+> explainable and evaluated approach.
+
 ## Executive decision
 
 Bosworth is technically feasible and addresses a real enterprise-agent problem: reusable AI capabilities are increasingly fragmented across Agent Skills, MCP servers, agents, and ordinary APIs. A user or host agent should not need to know which individual skill or tool implements a desired outcome.

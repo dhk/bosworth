@@ -1,13 +1,52 @@
 # Handoff
 
-## Proposed MVP development handover — 2026-12-11
+## Current state — 2026-12-12
+
+**Active branch:** `docs/mvp-design-baseline-v0.1` (stacked on the handover
+branch from PR #12)
+**Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
+
+The [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) answers the handover
+below. It defines the architecture, the five read-only MCP tools, inbound
+OAuth through an established issuer, outbound scoped read-only credentials,
+the permission model, credential handling, data contracts, failure behaviour,
+the minimum journal, Artifact Registry and context assembly, acceptance tests
+for Gates A–F, and an eleven-PR implementation plan.
+
+Nothing is implemented. The repository still contains no runtime, database,
+client integration or automated test.
+
+**Next task:** owner reviews the design baseline and answers decisions D1–D15
+(section 16). After approval, implementation proceeds one small, tested draft
+PR at a time, starting with PR 1 (skeleton, CI and fail-closed configuration).
+
+**Completion criterion for the baseline:** Gate A in the design baseline —
+owner approval, and README, HANDOFF and the baseline agreeing on promise,
+scope, non-goals and next step.
+
+**Not authorized by this document:** merging, deployment, credentials,
+live-data access, spending, or dispatching other agents.
+
+### Watch points
+
+1. Experiment 005 is test-only authorization evidence, not completed OAuth.
+2. Whether Todoist `data:read` covers comments and completed tasks is
+   unverified (design §18).
+3. Whether the issuer puts a usable custom scope in tokens for dynamically
+   registered clients is unverified (design §18).
+4. Gate C live evidence contains private material and stays out of this
+   public repository.
+5. Repository settings (branch protection) remain unverified.
+
+## MVP development handover — 2026-12-11
 
 Read the [Bosworth MVP development handover for Claude Duet](docs/handoffs/bosworth-mvp-development.md)
 for the proposed remote MCP service, real OAuth, scoped source integrations,
 evidence-backed work recovery, acceptance gates, and development sequence.
 
-**Next task:** Claude Duet returns a focused design-baseline PR and a
-dependency-ordered implementation plan for owner approval. This handover is
+**Task given by the handover (now answered by the design baseline above):**
+Claude Duet returns a focused design-baseline PR and a dependency-ordered
+implementation plan for owner approval. This handover is
 prepared for review; publishing it does not verify agent receipt or authorize
 implementation, merging, credentials, live-data access, or deployment.
 
