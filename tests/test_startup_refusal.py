@@ -1,0 +1,61 @@
+"""AT-B5: the process exits non-zero in production mode for each unsafe configuration.
+
+These run the real entry point in a subprocess, so they prove process behaviour,
+not only the loader's return value.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+from tests.conftest import GOOD_PRODUCTION_ENV
+
+
+def run_cli(env_overrides: dict[str, str | None], *args: str) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BOSWORTH_")}
+    for key, value in {**GOOD_PRODUCTION_ENV, **env_overrides}.items():
+        if value is not None:
+            env[key] = value
+    return subprocess.run(
+        [sys.executable, "-m", "bosworth", *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+UNSAFE_PRODUCTION_CONFIGS = {
+    "test-verifier flag": {"BOSWORTH_TEST_VERIFIER": "1"},
+    "unregistered verifier": {"BOSWORTH_VERIFIER": "accept_everything"},
+    "test verifier selected": {"BOSWORTH_VERIFIER": "local_test"},
+    "missing issuer": {"BOSWORTH_ISSUER": None},
+    "missing resource": {"BOSWORTH_RESOURCE_URL": None},
+    "http resource": {"BOSWORTH_RESOURCE_URL": "http://bosworth.example.test/mcp"},
+}
+
+
+@pytest.mark.parametrize("command", ["serve", "check-config"])
+@pytest.mark.parametrize(
+    "overrides", UNSAFE_PRODUCTION_CONFIGS.values(), ids=UNSAFE_PRODUCTION_CONFIGS
+)
+def test_production_refuses_to_start(command, overrides):
+    result = run_cli(overrides, command)
+    assert result.returncode == 2
+    assert "refusing to start" in result.stderr
+
+
+def test_production_with_env_unset_refuses_test_verifier():
+    result = run_cli({"BOSWORTH_ENV": None, "BOSWORTH_TEST_VERIFIER": "1"}, "check-config")
+    assert result.returncode == 2
+
+
+def test_good_production_config_passes_check():
+    result = run_cli({}, "check-config")
+    assert result.returncode == 0, result.stderr
+    assert "configuration ok (production)" in result.stdout

@@ -1,0 +1,155 @@
+"""Configuration loading with fail-closed production checks (design §5.3, §13; AT-B5).
+
+Configuration comes only from environment variables. ``load_settings`` collects every
+problem it finds and raises one ``ConfigError`` listing them, so an operator can fix a
+bad deployment in one pass. Nothing here reads secrets; issuer and resource URLs are
+public values.
+
+Rules:
+
+* ``BOSWORTH_ENV`` defaults to ``production``. Forgetting to set it must never relax
+  a check.
+* In production, the process refuses to start if the test-verifier flag is set, the
+  verifier is not a registered production verifier, the issuer or resource URL is
+  missing, or either URL is not ``https://``.
+* The resource URL is the canonical MCP endpoint: ``<scheme>://<host>/mcp`` with no
+  trailing slash, query, fragment or user info. The same string later becomes the
+  protected-resource ``resource``, the expected ``aud`` and the SDK's
+  ``resource_server_url`` (design §5.1).
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from urllib.parse import urlsplit
+
+
+class Environment(StrEnum):
+    PRODUCTION = "production"
+    DEVELOPMENT = "development"
+    TEST = "test"
+
+
+# Verifiers the code knows how to build. Only these names may be configured.
+PRODUCTION_VERIFIERS: frozenset[str] = frozenset({"authkit_jwks"})
+TEST_VERIFIERS: frozenset[str] = frozenset({"local_test"})
+REGISTERED_VERIFIERS: frozenset[str] = PRODUCTION_VERIFIERS | TEST_VERIFIERS
+
+DEFAULT_VERIFIER = "authkit_jwks"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
+MCP_PATH = "/mcp"
+
+_FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+
+class ConfigError(Exception):
+    """Raised when configuration is unusable. ``problems`` lists every reason."""
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = problems
+        super().__init__("invalid configuration: " + "; ".join(problems))
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    environment: Environment
+    issuer: str
+    resource_url: str
+    verifier: str
+    host: str
+    port: int
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment is Environment.PRODUCTION
+
+
+def _flag_is_set(value: str | None) -> bool:
+    """Any value other than an explicit false counts as set (fail closed)."""
+    if value is None:
+        return False
+    return value.strip().lower() not in _FALSE_VALUES
+
+
+def _check_url(name: str, value: str, *, require_https: bool, path: str | None) -> list[str]:
+    problems: list[str] = []
+    parts = urlsplit(value)
+    if parts.scheme not in ("https", "http"):
+        problems.append(f"{name} must be an absolute http(s) URL")
+        return problems
+    if require_https and parts.scheme != "https":
+        problems.append(f"{name} must use https in production")
+    if not parts.hostname:
+        problems.append(f"{name} must include a host")
+    if parts.username or parts.password:
+        problems.append(f"{name} must not include user info")
+    if parts.query or parts.fragment:
+        problems.append(f"{name} must not include a query or fragment")
+    if path is not None and parts.path != path:
+        problems.append(f"{name} path must be exactly {path} (no trailing slash)")
+    return problems
+
+
+def load_settings(env: Mapping[str, str] | None = None) -> Settings:
+    """Build ``Settings`` from ``env`` (defaults to ``os.environ``) or raise ``ConfigError``."""
+    source = os.environ if env is None else env
+    problems: list[str] = []
+
+    raw_env = source.get("BOSWORTH_ENV", Environment.PRODUCTION.value).strip().lower()
+    try:
+        environment = Environment(raw_env)
+    except ValueError:
+        problems.append("BOSWORTH_ENV must be one of: " + ", ".join(e.value for e in Environment))
+        environment = Environment.PRODUCTION  # judge the rest by the strictest rules
+    production = environment is Environment.PRODUCTION
+
+    verifier = source.get("BOSWORTH_VERIFIER", DEFAULT_VERIFIER).strip()
+    if verifier not in REGISTERED_VERIFIERS:
+        problems.append("BOSWORTH_VERIFIER is not a registered verifier")
+    elif production and verifier not in PRODUCTION_VERIFIERS:
+        problems.append("BOSWORTH_VERIFIER is a test verifier, refused in production")
+
+    if production and _flag_is_set(source.get("BOSWORTH_TEST_VERIFIER")):
+        problems.append("BOSWORTH_TEST_VERIFIER is set, refused in production")
+
+    issuer = source.get("BOSWORTH_ISSUER", "").strip()
+    if not issuer:
+        problems.append("BOSWORTH_ISSUER is required")
+    else:
+        problems += _check_url("BOSWORTH_ISSUER", issuer, require_https=production, path=None)
+
+    resource_url = source.get("BOSWORTH_RESOURCE_URL", "").strip()
+    if not resource_url:
+        problems.append("BOSWORTH_RESOURCE_URL is required")
+    else:
+        problems += _check_url(
+            "BOSWORTH_RESOURCE_URL", resource_url, require_https=production, path=MCP_PATH
+        )
+
+    host = source.get("BOSWORTH_HOST", DEFAULT_HOST).strip() or DEFAULT_HOST
+    port = DEFAULT_PORT
+    raw_port = source.get("BOSWORTH_PORT")
+    if raw_port is not None:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            problems.append("BOSWORTH_PORT must be an integer")
+        else:
+            if not 1 <= port <= 65535:
+                problems.append("BOSWORTH_PORT must be between 1 and 65535")
+
+    if problems:
+        raise ConfigError(problems)
+
+    return Settings(
+        environment=environment,
+        issuer=issuer,
+        resource_url=resource_url,
+        verifier=verifier,
+        host=host,
+        port=port,
+    )

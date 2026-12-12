@@ -1,0 +1,32 @@
+from __future__ import annotations
+
+from starlette.testclient import TestClient
+
+from bosworth import __version__
+from bosworth.app import create_app
+from bosworth.config import load_settings
+
+
+def client(env) -> TestClient:
+    return TestClient(create_app(load_settings(env)))
+
+
+def test_healthz_ok(good_env):
+    response = client(good_env).get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "version": __version__}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_healthz_discloses_no_configuration(good_env):
+    body = client(good_env).get("/healthz").text
+    for value in good_env.values():
+        assert value not in body
+
+
+def test_healthz_get_only(good_env):
+    assert client(good_env).post("/healthz").status_code == 405
+
+
+def test_no_mcp_endpoint_yet(good_env):
+    assert client(good_env).get("/mcp").status_code == 404
