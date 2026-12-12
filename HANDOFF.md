@@ -2,7 +2,7 @@
 
 ## Current state — 2026-12-12
 
-**Active branch:** `feat/pr2-inbound-auth` (PR 2, draft, against `main`)
+**Active branch:** `feat/pr3-store-policy` (PR 3, against `main`)
 **Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
 
 The [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) answers the handover
@@ -26,9 +26,24 @@ caching with a once-a-minute refetch limit, protected-resource metadata,
 Tests use a local test issuer with its own RSA keys (AT-B1–B3, AT-F6). No
 AuthKit account or real credentials are used. New settings:
 `BOSWORTH_JWKS_URL` (required with `authkit_jwks`) and
-`BOSWORTH_RATE_LIMIT_PER_MINUTE` (default 60).
+`BOSWORTH_RATE_LIMIT_PER_MINUTE` (default 60). PR 2 was merged into `main` on
+2026-12-12.
 
-**Next task:** owner reviews draft PR 2. After it, PR 3 (design §17).
+PR 3 adds the store and access rules (design §5.4, §8–§10): numbered
+forward-only SQLite migrations (WAL, foreign keys, `STRICT` tables, database
+file created 0600); `authorize()` reading membership live on every call and the
+only MCP path to a `TenantScope`; tenant-scoped store functions for tenants,
+members, work items, identifiers and source references; a durable audit sink
+with 180-day pruning; an idempotent journal keyed by SHA-256; and the operator
+CLI `bosworth admin` (`migrate`, `add-tenant`, `list-tenants`, `add-member`,
+`revoke-member`, `list-members`, `add-work`, `prune-audit`) with the database
+path from `--db` or `BOSWORTH_DB_PATH`. The policy and audit code is adapted
+from Experiment 005 with attribution (D14). Tests: AT-D6, AT-D7, AT-D8, AT-E3
+and AT-E4 at store level. The MCP app does not open the database yet; the
+capability tools in PR 4 wire it in.
+
+**Next task:** PR 3 review and merge, then PR 4 (actors, packs, registry and
+vault; design §17).
 
 **Completion criterion for the baseline (met 2026-12-12):** Gate A in the design baseline —
 owner approval, and README, HANDOFF and the baseline agreeing on promise,

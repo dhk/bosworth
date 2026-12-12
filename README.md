@@ -18,9 +18,10 @@ the adaptor layer. The durable product is the continuity layer.
 ## Status
 
 Bosworth's design baseline is approved and implementation has started. The
-code so far has configuration checks, a health endpoint and a signed-in `/mcp`
-endpoint tested against a local test issuer only; no tools, no live issuer and
-no supported client integration exist yet. Three kinds of evidence exist and should not be confused:
+code so far has configuration checks, a health endpoint, a signed-in `/mcp`
+endpoint tested against a local test issuer only, and a SQLite store with
+tenant-scoped access rules, audit records, an idempotent journal and an operator
+CLI; no tools, no live issuer and no supported client integration exist yet. Three kinds of evidence exist and should not be confused:
 
 | Evidence | What it shows | What it does not show |
 |---|---|---|
@@ -33,7 +34,9 @@ no supported client integration exist yet. Three kinds of evidence exist and sho
 - [x] MVP development handover prepared
 - [x] [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) approved by the owner (2026-12-12)
 - [x] Skeleton: CI, locked dependencies, fail-closed configuration, `/healthz` (PR 1)
-- [ ] Inbound sign-in: JWT verifier, metadata, challenges, scope, rate limit (PR 2)
+- [x] Inbound sign-in: JWT verifier, metadata, challenges, scope, rate limit (PR 2)
+- [ ] Store and access rules: migrations, membership, tenant scope, audit, journal,
+  operator CLI (PR 3)
 - [ ] Authenticated remote MCP server reachable from an existing AI client
 - [ ] Read-only Drive, Todoist and GitHub adapters
 - [ ] Evidence-backed work-trail recovery and context assembly pass the
