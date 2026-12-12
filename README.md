@@ -17,8 +17,9 @@ the adaptor layer. The durable product is the continuity layer.
 
 ## Status
 
-Bosworth is in design. No service runtime or supported client integration
-exists yet. Three kinds of evidence exist and should not be confused:
+Bosworth's design baseline is approved and implementation has started. The
+code so far is a skeleton (configuration checks and a health endpoint); no
+MCP endpoint or supported client integration exists yet. Three kinds of evidence exist and should not be confused:
 
 | Evidence | What it shows | What it does not show |
 |---|---|---|
@@ -29,7 +30,8 @@ exists yet. Three kinds of evidence exist and should not be confused:
 - [x] Product hypothesis and Phase 1 boundaries defined
 - [x] Minimal Session Event Registry v0.1 specified (independent experiment)
 - [x] MVP development handover prepared
-- [ ] [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) approved by the owner
+- [x] [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) approved by the owner (2026-12-12)
+- [ ] Skeleton: CI, locked dependencies, fail-closed configuration, `/healthz` (PR 1)
 - [ ] Authenticated remote MCP server reachable from an existing AI client
 - [ ] Read-only Drive, Todoist and GitHub adapters
 - [ ] Evidence-backed work-trail recovery and context assembly pass the
@@ -47,7 +49,7 @@ The [design baseline](docs/design/mvp-v0.1.md) specifies a remote HTTPS MCP
 server with real OAuth, five read-only tools, scoped read-only Drive, Todoist
 and GitHub integrations, durable storage with tenant isolation and audit
 records, measurable acceptance tests, and a dependency-ordered implementation
-plan. It is a proposal until the owner approves it.
+plan. The owner approved it on 2026-12-12.
 
 ## Phase 1
 
@@ -114,6 +116,26 @@ MVP v0.1 persists identifiers, links, revisions and typed facts from source
 systems, not document or message bodies. Future transcript, memory, and
 content systems require separate data contracts and privacy policies.
 
+## Development
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12.
+
+```sh
+uv sync --locked
+uv run ruff check . && uv run ruff format --check .
+uv run pytest
+```
+
+Configuration comes from environment variables and defaults to production
+rules; see `src/bosworth/config.py`. A local check:
+
+```sh
+BOSWORTH_ENV=development \
+BOSWORTH_ISSUER=http://127.0.0.1:9000 \
+BOSWORTH_RESOURCE_URL=http://127.0.0.1:8080/mcp \
+uv run bosworth check-config
+```
+
 ## Project continuity
 
 Read [HANDOFF.md](HANDOFF.md) before starting work. It is the living statement
@@ -122,6 +144,5 @@ decisions belong under `docs/design/`.
 
 ## License
 
-Intended to be MIT. A root `LICENSE` with the copyright holder filled in is
-pending owner decision D13 in the design baseline; `template/LICENSE` still
-holds a placeholder.
+MIT (owner decision D13). See [LICENSE](LICENSE). `template/LICENSE` keeps
+its placeholder for projects started from the template.

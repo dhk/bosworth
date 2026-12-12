@@ -2,8 +2,8 @@
 
 ## Current state — 2026-12-12
 
-**Active branch:** `docs/mvp-design-baseline-v0.1` (stacked on the handover
-branch from PR #12)
+**Active branch:** `feat/pr1-skeleton` (PR 1, stacked on the design baseline
+branch `docs/mvp-design-baseline-v0.1`, PR #13, which is stacked on PR #12)
 **Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
 
 The [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) answers the handover
@@ -13,14 +13,18 @@ the permission model, credential handling, data contracts, failure behaviour,
 the minimum journal, Artifact Registry and context assembly, acceptance tests
 for Gates A–F, and an eleven-PR implementation plan.
 
-Nothing is implemented. The repository still contains no runtime, database,
-client integration or automated test.
+The owner approved the baseline on 2026-12-12 (decisions D1–D17, design
+§16.1). PR 1 adds the skeleton: `pyproject.toml` and `uv.lock` (Python 3.12,
+`mcp==2.3.0`), CI (ruff, pytest, pip-audit, gitleaks history scan), a
+fail-closed configuration loader with production startup refusal (AT-B5),
+`GET /healthz`, and the root MIT `LICENSE` (D13). There is still no MCP
+endpoint, auth, database or source access.
 
-**Next task:** owner approves the design baseline (decisions D1–D17 answered 2026-12-12, design §16.1).
-After approval, implementation proceeds one small, tested draft
-PR at a time, starting with PR 1 (skeleton, CI and fail-closed configuration).
+**Next task:** owner reviews draft PR 1. After it, PR 2 (inbound auth: JWT
+verifier, local test issuer, protected-resource metadata, challenges, scope
+check, rate limit; design §17).
 
-**Completion criterion for the baseline:** Gate A in the design baseline —
+**Completion criterion for the baseline (met 2026-12-12):** Gate A in the design baseline —
 owner approval, and README, HANDOFF and the baseline agreeing on promise,
 scope, non-goals and next step.
 

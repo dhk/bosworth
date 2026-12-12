@@ -1,0 +1,46 @@
+[project]
+name = "bosworth"
+version = "0.1.0.dev0"
+description = "Read-only MCP server that helps an AI client recover where a piece of work stands across Drive, Todoist and GitHub."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Dave Holmes-Kinsella" }]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Pinned exactly: 2.3.0 is past advisory GHSA-w4fh-qvv9-3v23 (design §4).
+    "mcp==2.3.0",
+]
+
+[project.scripts]
+bosworth = "bosworth.__main__:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28",
+    "pip-audit>=2.9",
+    "pytest>=8.4",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bosworth"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
