@@ -14,3 +14,19 @@ GOOD_PRODUCTION_ENV = {
 @pytest.fixture
 def good_env() -> dict[str, str]:
     return dict(GOOD_PRODUCTION_ENV)
+
+
+@pytest.fixture
+def conn(tmp_path):
+    from bosworth.store.db import open_store
+
+    connection = open_store(tmp_path / "bosworth.db")
+    yield connection
+    connection.close()
+
+
+@pytest.fixture
+def world(conn):
+    from tests._store import build_world
+
+    return build_world(conn)
