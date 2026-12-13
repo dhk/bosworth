@@ -129,13 +129,15 @@ The second `curl` should print the same document as the first.
 
 **1g. AuthKit.** This step assumes the AuthKit environment is already set up as design
 §5.1 describes: Google sign-in on, Client ID Metadata Documents and Dynamic Client
-Registration on, and `bosworth:read` in the MCP default scopes. If the dashboard keeps a
-list of allowed redirect URIs, it must hold `https://claude.ai/api/mcp/auth_callback`
-(Claude web, Desktop, mobile) and `http://localhost/callback` and
-`http://127.0.0.1/callback` (Claude Code). WorkOS's MCP page does not say whether
-clients registered by CIMD or DCR need that list, so check it once rather than assume.
+Registration on, and `bosworth:read` in the MCP default scopes. There is no redirect URI
+list to fill in: clients registered by CIMD or DCR send their own `redirect_uris`
+(RFC 7591 §2), and the dashboard shows no such list for MCP (checked on the first
+deploy, 2026-12-12).
 
-Then set the resource indicator to exactly `https://$TSHOST/bosworth/mcp`. Tokens are
+Then, in the WorkOS dashboard under Connect, Configuration, MCP tab, MCP resource
+indicators, add exactly `https://$TSHOST/bosworth/mcp` and make sure it is badged
+Default (its menu offers Set as default otherwise). WorkOS uses the default for
+clients that register through CIMD or DCR, which is how Claude connects. Tokens are
 then issued with that `aud`, which is what Bosworth checks.
 
 **1h. Tenant, member and pack.** `bosworth-admin` runs `bosworth admin` as the service
@@ -175,6 +177,12 @@ Two things the first sign-in settles (design §18 Q3): the token carries `boswor
 (otherwise every call gets `403 insufficient_scope`), and its header says `typ: at+jwt`
 (otherwise the log says `access token refused: typ not at+jwt`). Either one is a
 code or AuthKit change, not a host fix.
+
+A `deny not_permitted` row with your AuthKit issuer and `user_…` subject means the
+sign-in and token passed every check (signature, issuer, audience, `typ`, scope) and
+only membership was missing. That is what the first call looks like before 1h. On the
+first deploy, AuthKit's staging tokens passed, so neither AuthKit question above needs
+a change.
 
 ## 2. Update and roll back
 
