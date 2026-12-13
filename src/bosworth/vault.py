@@ -148,13 +148,50 @@ def scrub(text: str) -> str:
 _installed = False
 
 
-def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
+_PLAIN_ARGS = (int, float, bool, type(None))
+
+
+def _scrub_arg(value: object) -> object:
+    return value if isinstance(value, _PLAIN_ARGS) else scrub(str(value))
+
+
+def _scrub_args(args: object) -> object:
+    if isinstance(args, tuple):
+        return tuple(_scrub_arg(a) for a in args)
+    if isinstance(args, dict):
+        return {k: _scrub_arg(v) for k, v in args.items()}
+    return args
+
+
+def _scrub_message(record: logging.LogRecord) -> None:
+    """Scrub the message, keeping ``msg`` and ``args`` apart where that is safe.
+
+    Some formatters read ``args`` themselves (uvicorn's access log unpacks the tuple),
+    so collapsing every record into one string breaks them. Each argument is scrubbed
+    on its own, and the parts are kept only if they join into exactly the scrubbed
+    whole message. Otherwise (a secret split across the format string and an
+    argument, such as ``"Bearer prefix%s"``) the record is collapsed into that one
+    scrubbed string.
+    """
     try:
-        message = record.getMessage()
+        message = scrub(record.getMessage())
     except Exception:
-        message = str(record.msg)
-    record.msg = scrub(message)
+        message = scrub(str(record.msg))
+    if isinstance(record.msg, str) and record.args:
+        msg, args = scrub(record.msg), _scrub_args(record.args)
+        try:
+            joined = msg % args
+        except Exception:
+            joined = None
+        if joined == message:
+            record.msg, record.args = msg, args
+            return
+    record.msg = message
     record.args = None
+
+
+def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
+    _scrub_message(record)
     if record.exc_info:
         record.exc_text = scrub(logging.Formatter().formatException(record.exc_info))
         record.exc_info = None

@@ -40,8 +40,10 @@ integration exist yet. Three kinds of evidence exist and should not be confused:
 - [x] Inbound sign-in: JWT verifier, metadata, challenges, scope, rate limit (PR 2)
 - [x] Store and access rules: migrations, membership, tenant scope, audit, journal,
   operator CLI (PR 3)
-- [ ] Source manifests, work pack, credential vault, `list_capabilities` and
+- [x] Source manifests, work pack, credential vault, `list_capabilities` and
   `get_connection_status` (PR 4)
+- [ ] Deploy on lobster: systemd, Tailscale Funnel, AuthKit, encrypted backups,
+  [runbook](docs/runbook.md) (PR 5)
 - [ ] Authenticated remote MCP server reachable from an existing AI client
 - [ ] Read-only Drive, Todoist and GitHub adapters
 - [ ] Evidence-backed work-trail recovery and context assembly pass the

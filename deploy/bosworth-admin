@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run `bosworth admin ...` on the host as the service user, with the service's settings
+# and its vault key, without the key ever sitting in a file you can read. Needs sudo.
+#   sudo /opt/bosworth/deploy/bosworth-admin list-tenants
+# Standard input passes through, so `connect` can read a credential from a pipe.
+set -eu
+exec systemd-run --quiet --pipe --wait --collect \
+  --property=User=bosworth --property=Group=bosworth \
+  --property=EnvironmentFile=/etc/bosworth/bosworth.env \
+  --property=LoadCredentialEncrypted=bosworth-vault-key:/etc/credstore.encrypted/bosworth-vault-key \
+  --property=StateDirectory=bosworth --property=UMask=0077 \
+  --property=PrivateTmp=yes --property=ProtectHome=yes \
+  /opt/bosworth/.venv/bin/bosworth admin "$@"

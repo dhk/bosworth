@@ -3,8 +3,9 @@
 Runs on the host against the database file, never over MCP, so every MCP tool stays
 read-only. Each action is scoped to one tenant through ``policy.operator_scope`` and
 audited under the ``bosworth:operator`` issuer with the local user name. Commands with
-no tenant (``migrate``, ``list-tenants``, ``prune-audit``) and refused or failed
-commands are audited too, with a reason code and no request values (design §10).
+no tenant (``migrate``, ``list-tenants``, ``prune-audit``, ``audit-tail``, ``backup``)
+and refused or failed commands are audited too, with a reason code and no request
+values (design §10).
 
 The database path comes from ``--db`` or ``BOSWORTH_DB_PATH``. ``migrate`` creates the
 file (mode 0600) if needed; every other command needs an existing, migrated database.
@@ -15,6 +16,12 @@ the vault key from ``--vault-key``, ``BOSWORTH_VAULT_KEY_FILE`` or
 ``$CREDENTIALS_DIRECTORY/bosworth-vault-key``. ``enable-pack`` sets the tenant's
 allowlist for a work pack, one ``--allow actor=value`` per project, folder or
 repository.
+
+Backups (PR 5): ``backup`` seals a snapshot into ``--to`` (default
+``$BOSWORTH_BACKUP_DIR``, else ``backups`` beside the database) and keeps the newest
+``--keep`` (14). ``restore BACKUP`` writes into ``--db``, which must not exist yet, so a
+restore never overwrites a live database; the runbook swaps files with the service
+stopped. Both need the vault key, like ``connect``.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from pathlib import Path
 from bosworth.actors.manifest import ManifestError
 from bosworth.actors.registry import load_registry
 from bosworth.audit import AUDIT_RETENTION_DAYS, AuditEvent, SqliteAuditSink, prune_audit
+from bosworth.backup import DEFAULT_KEEP, BackupError, create_backup, prune, restore_backup
 from bosworth.config import VAULT_CREDENTIAL_NAME
 from bosworth.policy import (
     ADMIN_READ,
@@ -120,6 +128,18 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     p = cmds.add_parser("prune-audit", help="delete audit records past retention")
     p.add_argument("--days", type=int, default=AUDIT_RETENTION_DAYS)
 
+    p = cmds.add_parser("audit-tail", help="show the newest audit records, newest first")
+    p.add_argument("--limit", type=int, default=20)
+
+    p = cmds.add_parser("backup", help="write an encrypted backup and prune old ones")
+    p.add_argument("--to", default=None, metavar="DIR", help="default: $BOSWORTH_BACKUP_DIR")
+    p.add_argument("--keep", type=int, default=DEFAULT_KEEP)
+    p.add_argument("--vault-key", default=None, metavar="PATH")
+
+    p = cmds.add_parser("restore", help="restore a backup into --db, which must not exist")
+    p.add_argument("backup", metavar="BACKUP")
+    p.add_argument("--vault-key", default=None, metavar="PATH")
+
 
 class CommandRefused(Exception):
     """An operator request Bosworth will not carry out, with an audit reason code."""
@@ -162,6 +182,8 @@ def _failure_reason(exc: BaseException) -> str:
         return "manifest_error"
     if isinstance(exc, VaultError):
         return "vault_error"
+    if isinstance(exc, BackupError):
+        return "backup_error"
     return "store_error"
 
 
@@ -238,6 +260,8 @@ def run(args: argparse.Namespace) -> int:
         return _fail("no database: pass --db or set BOSWORTH_DB_PATH", EXIT_USAGE)
     command: str = args.admin_command
     actor = getpass.getuser()
+    if command == "restore":
+        return _restore(path, actor, args)
     try:
         conn = _open(path, create=command == "migrate")
     except (StoreError, OSError, sqlite3.Error) as exc:
@@ -254,11 +278,45 @@ def run(args: argparse.Namespace) -> int:
             sqlite3.Error,
             ManifestError,
             VaultError,
+            BackupError,
         ) as exc:
             _audit_failure(conn, audit, actor, command, exc)
             return _fail(str(exc))
     finally:
         conn.close()
+
+
+def _backup_dir(explicit: str | None, db_path: str) -> Path:
+    chosen = explicit or os.environ.get("BOSWORTH_BACKUP_DIR", "").strip()
+    return Path(chosen) if chosen else Path(db_path).parent / "backups"
+
+
+def path_of(conn: sqlite3.Connection) -> str:
+    """The main database file of ``conn``."""
+    for _seq, name, file in conn.execute("PRAGMA database_list"):
+        if name == "main":
+            return str(file)
+    raise StoreError("database has no main file")
+
+
+def _restore(path: str, actor: str, args: argparse.Namespace) -> int:
+    """Restore into a database path that does not exist yet, then migrate and audit."""
+    try:
+        key = load_key(_vault_key_path(args.vault_key))
+        version = restore_backup(Path(args.backup), Path(path), key)
+        conn = _open(path, create=True)
+    except (CommandRefused, BackupError, VaultError, StoreError, OSError, sqlite3.Error) as exc:
+        return _fail(str(exc))
+    try:
+        applied = migrate(conn)
+        _emit(SqliteAuditSink(conn), actor, "restore", decision="allow", reason="operator")
+    except (StoreError, sqlite3.Error) as exc:
+        return _fail(str(exc))
+    finally:
+        conn.close()
+    note = f", migrated {applied}" if applied else ""
+    print(f"restored schema version {version} into {path}{note}")
+    return EXIT_OK
 
 
 def _dispatch(
@@ -287,6 +345,32 @@ def _dispatch(
         _emit(audit, actor, command, decision="allow", reason="operator")
         for tenant in repository.list_tenants(conn):
             print(f"{tenant.tenant_id}\t{tenant.name}\t{tenant.created_at}")
+        return EXIT_OK
+
+    if command == "audit-tail":
+        # Audit rows hold no request values or secrets (design §10). Shows denials with
+        # no tenant too: that is how the first sign-in's (iss, sub) is found (runbook).
+        if not 1 <= args.limit <= 1000:
+            raise CommandRefused("--limit must be between 1 and 1000", "invalid_argument")
+        rows = conn.execute(
+            "SELECT at, decision, reason, operation, issuer, subject, tenant_id"
+            " FROM audit_events ORDER BY at DESC, rowid DESC LIMIT ?",
+            (args.limit,),
+        ).fetchall()
+        _emit(audit, actor, command, decision="allow", reason="operator")
+        for row in rows:
+            print("\t".join("-" if v is None else str(v) for v in row))
+        return EXIT_OK
+
+    if command == "backup":
+        if args.keep < 1:
+            raise CommandRefused("--keep must be at least 1", "invalid_argument")
+        key = load_key(_vault_key_path(args.vault_key))
+        dest = _backup_dir(args.to, path_of(conn))
+        written = create_backup(conn, dest, key)
+        removed = prune(dest, args.keep)
+        _emit(audit, actor, command, decision="allow", reason="operator")
+        print(f"wrote {written}; removed {len(removed)} older backups")
         return EXIT_OK
 
     if command == "prune-audit":
