@@ -347,12 +347,16 @@ def _dispatch(
         scope = operator_scope(
             tenant_id=args.tenant, operation=ADMIN_WRITE, audit=audit, actor=actor
         )
-        if command == "disable-pack":
+        if pack is None:  # disable-pack for a pack the registry no longer ships
             if not connections.disable_pack(conn, scope, args.pack):
                 return _fail("that pack is not enabled")
             print("pack disabled")
             return EXIT_OK
-        assert pack is not None  # noqa: S101 - refused above
+        if command == "disable-pack":
+            if not connections.disable_pack(conn, scope, pack.id):
+                return _fail("that pack is not enabled")
+            print("pack disabled")
+            return EXIT_OK
         cleaned = connections.enable_pack(conn, scope, registry, pack, allow)
         missing = [a for a in pack.actors if not cleaned.get(a)]
         print(f"pack {pack.id} enabled")

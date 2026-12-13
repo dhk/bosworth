@@ -158,7 +158,7 @@ JWKS handling: cache keys; on an unknown `kid`, refetch at most once per 60 s; i
 
 Bosworth holds its own credentials for each source, separately from the inbound token, which is never forwarded anywhere. An existing ChatGPT or Claude connector to Drive/Todoist/GitHub is not reusable by Bosworth.
 
-| Source | Recommended credential (decision) | Scope | Pilot allowlist (held in the work pack, §12.1) | Known limits to verify |
+| Source | Recommended credential (decision) | Scope | Pilot allowlist (set per tenant when the pack is enabled, §12.1) | Known limits to verify |
 |---|---|---|---|---|
 | GitHub | GitHub App owned by the owner, installed on selected repositories; app private key in the host secret store; one-hour installation tokens minted per use (D9) | Metadata, Contents, Issues, Pull requests, Actions: read | `dhk/bosworth`, `dhk/computational-experiments` (installation repositories) | Search API rate limits for installation tokens; Actions run visibility under the app |
 | Todoist | Owner's personal API token (D8). The token itself is full read-write; Bosworth's adapter issues read requests only (HTTP GET, plus read-only sync/search endpoints named in the actor manifest), enforced in code and tested | Read in code | Agent Coordination project only | Token grants write access if leaked: encrypted in the vault (D6), scrubbed from logs, rotated from Todoist settings if exposed. Adapter test asserts no non-read method or endpoint is ever called. |
@@ -382,13 +382,15 @@ A manifest is validated at startup against a schema; an invalid manifest, an ada
 
 ### 12.1 Work packs (decision D17)
 
-A **work pack** (`packs/<pack>.yaml`) names one kind of work and declares what it needs: which actors, and within each actor the exact allowlist (Drive folder IDs, Todoist project IDs, GitHub repositories), plus the identifier conventions that mark that kind of work (for example the coordination protocol's request and response UUIDs and "For X | …" / "From X | …" titles). Actors say how to talk to a service; packs say where this work lives. Adapters read allowlists only from packs, so no allowlist is hard-coded in an adapter.
+A **work pack** (`packs/<pack>.yaml`) names one kind of work and declares what it needs: which actors, plus the identifier conventions that mark that kind of work (for example the coordination protocol's request and response UUIDs and "For X | …" / "From X | …" titles). Actors say how to talk to a service; packs say where this work lives.
+
+The exact allowlist values (Drive folder IDs, Todoist project IDs, GitHub repositories) are not in the pack file. The owner sets them per tenant when enabling the pack (`bosworth admin enable-pack --allow ACTOR=VALUE`), and each value is checked against the pattern its actor's manifest declares. This keeps account identifiers out of the public repository and lets one pack serve tenants with different folders and projects. The values are stored in the database (`pack_allowlist`), changed only by the operator, and handed to an adapter through its call context; no allowlist is hard-coded in an adapter (AT-D16 code scan).
 
 v0.1 ships one pack, `agent-coordination`, written by hand: the Todoist Agent Coordination project, the pilot Drive folder, and `dhk/bosworth` and `dhk/computational-experiments`. Every work item belongs to exactly one pack; `find_work` and `get_work_trail` search only within the packs the principal's tenant has enabled.
 
 Packs change only by reviewed edit. Bosworth may later *suggest* pack changes from the routing-miss log and resolved trails (for example, repeated links to an object outside the pack); a suggestion is shown to the owner and never applied automatically, because a pack change widens access. Suggestions are out of scope for v0.1.
 
-`capabilities.yaml` in the repository is the reviewed manifest: ID, provider, operations, risk, approval rule, required scopes, setup step text. A capability's status is derived from its connection: `available` (connected and last check OK), `awaiting_setup` (no connection), `needs_reauth` (expired or failed check), `unavailable` (provider outage), `blocked_by_approval` (capability present in manifest but not enabled by the owner). Adding a capability is a reviewed PR to the manifest plus an adapter, never a runtime action.
+Capabilities are declared in each actor manifest (`manifests/actors/<actor>.yaml`, `capabilities:`), not in a separate file, so an actor brings its own: ID, operations (read only in v0.1), risk, approval rule, and the credential's scopes and setup step text. A capability's status is derived in this order: `blocked_by_approval` (its actor is in no pack the tenant has enabled), `unavailable` (no adapter ships for it, or the last check could not reach the source), `awaiting_setup` (no connection), `needs_reauth` (the credential is expired or was refused), `available` (connected and last check OK). Adding a capability is a reviewed PR to a manifest plus an adapter, never a runtime action.
 
 ## 13. Failure behaviour
 

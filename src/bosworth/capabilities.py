@@ -23,7 +23,8 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -131,6 +132,50 @@ def _stale(connection: Connection, now: datetime) -> bool:
     return last is None or now - last >= CHECK_INTERVAL
 
 
+@contextmanager
+def adapter_context(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    services: Services,
+    actor: Actor,
+    connection: Connection,
+    allowlist: frozenset[str],
+    deadline: float,
+) -> Iterator[AdapterContext | None]:
+    """Everything an adapter call gets, or ``None`` if the credential cannot be opened.
+
+    The context carries the tenant's own credential, an egress client bound to the
+    actor's manifest hosts, and the allowlist from the tenant's enabled packs. Nothing
+    from the inbound request is in it (AT-D10).
+    """
+    try:
+        secret = store.open_credential(conn, scope, services.vault, connection.connection_id)
+    except VaultError:
+        log.warning("credential for a %s connection cannot be decrypted", actor.id)
+        secret = None
+    if secret is None:
+        yield None
+        return
+    with EgressClient(
+        tenant_id=scope.tenant_id,
+        actor_id=actor.id,
+        hosts=actor.manifest.egress_hosts,
+        bucket=services.bucket,
+        deadline=deadline,
+        transport=services.transport,
+        clock=services.monotonic,
+    ) as http:
+        yield AdapterContext(
+            tenant_id=scope.tenant_id,
+            connection_id=connection.connection_id,
+            actor_id=actor.id,
+            allowlist_kind=actor.manifest.allowlist.kind,
+            allowlist=allowlist,
+            credential=secret,
+            http=http,
+        )
+
+
 def run_check(
     conn: sqlite3.Connection,
     scope: TenantScope,
@@ -144,32 +189,10 @@ def run_check(
     adapter = actor.adapter
     if adapter is None:
         return connection
-    try:
-        secret = store.open_credential(conn, scope, services.vault, connection.connection_id)
-    except VaultError:
-        log.warning("credential for a %s connection cannot be decrypted", actor.id)
-        secret = None
-    if secret is None:
-        result = CheckResult("unauthorized")
-    else:
-        with EgressClient(
-            tenant_id=scope.tenant_id,
-            actor_id=actor.id,
-            hosts=actor.manifest.egress_hosts,
-            bucket=services.bucket,
-            deadline=deadline,
-            transport=services.transport,
-            clock=services.monotonic,
-        ) as http:
-            ctx = AdapterContext(
-                tenant_id=scope.tenant_id,
-                connection_id=connection.connection_id,
-                actor_id=actor.id,
-                allowlist_kind=actor.manifest.allowlist.kind,
-                allowlist=allowlist,
-                credential=secret,
-                http=http,
-            )
+    with adapter_context(conn, scope, services, actor, connection, allowlist, deadline) as ctx:
+        if ctx is None:
+            result = CheckResult("unauthorized")
+        else:
             try:
                 result = adapter.check(ctx)  # type: ignore[attr-defined]
                 if not isinstance(result, CheckResult):

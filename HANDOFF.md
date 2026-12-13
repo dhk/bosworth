@@ -2,7 +2,7 @@
 
 ## Current state — 2026-12-12
 
-**Active branch:** `feat/pr3-store-policy` (PR 3, against `main`)
+**Active branch:** `feat/pr4-actors-packs` (PR 4, against `main`)
 **Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
 
 The [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) answers the handover
@@ -40,10 +40,30 @@ CLI `bosworth admin` (`migrate`, `add-tenant`, `list-tenants`, `add-member`,
 path from `--db` or `BOSWORTH_DB_PATH`. The policy and audit code is adapted
 from Experiment 005 with attribution (D14). Tests: AT-D6, AT-D7, AT-D8, AT-E3
 and AT-E4 at store level. The MCP app does not open the database yet; the
-capability tools in PR 4 wire it in.
+capability tools in PR 4 wire it in. PR 3 was merged into `main` on 2026-12-12.
 
-**Next task:** PR 3 review and merge, then PR 4 (actors, packs, registry and
-vault; design §17).
+PR 4 adds sources and the first tools (design §7.4, §7.5, §12, §12.1):
+strict YAML actor manifests for Todoist, GitHub and Drive under
+`src/bosworth/manifests/actors/`, the `agent-coordination` work pack under
+`manifests/packs/`, a registry that loads them and checks each adapter against
+its manifest, a bounded egress client (manifest hosts only, GET/HEAD, no
+redirects, size and time limits, retries, per-source rate limit), an AES-256-GCM
+credential vault with a log scrubber, connection and pack tables (migration 2),
+and the read-only MCP tools `list_capabilities` and `get_connection_status`.
+New operator commands: `connect` (credential from stdin), `disconnect`,
+`list-connections`, `enable-pack --allow ACTOR=VALUE`, `disable-pack`,
+`list-packs`. New settings: `BOSWORTH_DB_PATH` (required in production) and
+`BOSWORTH_VAULT_KEY_FILE` (defaults to the systemd credential
+`bosworth-vault-key`). No adapter ships yet, so every source reads as
+`unavailable`; Todoist is PR 6. Tests cover AT-D9, AT-D10, AT-D13 and AT-D16
+with fake adapters.
+
+The order after PR 5 is Todoist first (owner, 2026-12-12): PR 6 Todoist, PR 7
+resolver and trail recovery on Todoist alone, PR 8 GitHub, PR 9 Drive, PR 10
+assembler, PR 11 live acceptance.
+
+**Next task:** PR 4 review and merge, then PR 5 (deploy on lobster with the
+AuthKit staging issuer; design §17).
 
 **Completion criterion for the baseline (met 2026-12-12):** Gate A in the design baseline —
 owner approval, and README, HANDOFF and the baseline agreeing on promise,

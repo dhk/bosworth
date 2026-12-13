@@ -21,7 +21,10 @@ Bosworth's design baseline is approved and implementation has started. The
 code so far has configuration checks, a health endpoint, a signed-in `/mcp`
 endpoint tested against a local test issuer only, and a SQLite store with
 tenant-scoped access rules, audit records, an idempotent journal and an operator
-CLI; no tools, no live issuer and no supported client integration exist yet. Three kinds of evidence exist and should not be confused:
+CLI. Sources are described by manifests (Todoist, GitHub, Drive) and grouped into
+one work pack; credentials are stored encrypted; two read-only tools report what
+is connected. No source adapter, no live issuer and no supported client
+integration exist yet. Three kinds of evidence exist and should not be confused:
 
 | Evidence | What it shows | What it does not show |
 |---|---|---|
@@ -35,8 +38,10 @@ CLI; no tools, no live issuer and no supported client integration exist yet. Thr
 - [x] [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) approved by the owner (2026-12-12)
 - [x] Skeleton: CI, locked dependencies, fail-closed configuration, `/healthz` (PR 1)
 - [x] Inbound sign-in: JWT verifier, metadata, challenges, scope, rate limit (PR 2)
-- [ ] Store and access rules: migrations, membership, tenant scope, audit, journal,
+- [x] Store and access rules: migrations, membership, tenant scope, audit, journal,
   operator CLI (PR 3)
+- [ ] Source manifests, work pack, credential vault, `list_capabilities` and
+  `get_connection_status` (PR 4)
 - [ ] Authenticated remote MCP server reachable from an existing AI client
 - [ ] Read-only Drive, Todoist and GitHub adapters
 - [ ] Evidence-backed work-trail recovery and context assembly pass the
