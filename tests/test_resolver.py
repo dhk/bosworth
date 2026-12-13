@@ -239,6 +239,41 @@ def test_find_work_on_a_task_with_a_long_handoff_thread_is_complete(tmp_path):
     assert entry["matched_in"] == {"comment": 25, "task": 1}
 
 
+def test_find_work_says_partial_when_the_artifact_cap_drops_evidence(tmp_path):
+    # Copilot on PR 32: one task's handoff thread can fill the 50-artifact budget, and
+    # the later matching task's evidence was dropped while Todoist still read "ok".
+    handoffs = tuple(
+        _comment(f"6Jf8H{n:04d}aaaaaa", "6Jf8B0001aaaaaaa", f"Handoff {n} | {REQ}")
+        for n in range(resolver.MAX_ARTIFACTS)
+    )
+    w = World(tmp_path, world_with(brief(), brief("6Jf8B0002aaaaaaa"), comments=handoffs))
+    found = w.find(REQ)
+    assert found["sources"]["todoist"] == "partial"
+
+
+def test_free_text_says_partial_when_hits_are_cut_to_the_limit(tmp_path):
+    # Copilot on PR 32: Todoist now counts its limit by task, so 15 tasks that each
+    # have a matching comment give 30 hits, and cutting them to 20 must say so.
+    lunches = [_task(f"6Jf8X{n:04d}aaaaaa", IN, f"Pack the lunch {n}") for n in range(15)]
+    notes = [
+        _comment(f"6Jf8Y{n:04d}aaaaaa", f"6Jf8X{n:04d}aaaaaa", f"lunch note {n}") for n in range(15)
+    ]
+    w = World(tmp_path, world_with(*lunches, comments=tuple(notes)))
+    found = w.find("lunch")
+    assert len(found["unregistered_hits"]) == resolver.MAX_LIMIT
+    assert found["sources"]["todoist"] == "partial"
+
+
+def test_free_text_that_fits_the_limit_is_complete(tmp_path):
+    lunches = [
+        _task(f"6Jf8X{n:04d}aaaaaa", IN, f"Pack the lunch {n}") for n in range(resolver.MAX_LIMIT)
+    ]
+    w = World(tmp_path, world_with(*lunches))
+    found = w.find("lunch")
+    assert len(found["unregistered_hits"]) == resolver.MAX_LIMIT
+    assert found["sources"]["todoist"] == "ok"
+
+
 def test_find_work_says_rate_limited_when_the_limiter_stopped_the_search(tmp_path):
     w = World(tmp_path, world_with(brief(), brief("6Jf8B0002aaaaaaa")))
     w.services.bucket = TokenBucket(rate=0.0001, burst=2)

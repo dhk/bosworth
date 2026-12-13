@@ -186,6 +186,7 @@ Rules for all adapters:
 
 - **What the limit counts:** a search's `max_results` counts work items, not hits. A Todoist task and every matching comment on it are one item; a project's own matching comments are one item. On lobster one task's 19 handoff comments, each carrying the request UUID, filled all 20 places and made Todoist read `partial`. A task's matching comments now stop at 50 (more marks the answer `partial`), and a search that finds exactly the limit is complete.
 - **Why a search stopped:** `SearchResult.stopped_by` names the egress failure that cut a partial search short. When it is `rate_limited` the source reports `rate_limited`, not `partial`; a search that found nothing before the failure fails as before.
+- **Resolver caps say so too:** when `find_work` or `get_work_trail` reaches its 50-artifact cap and drops what a source returned, or `find_work` cuts its unregistered hits to 20, each source that lost something reports `partial` instead of `ok`.
 - **Waiting for the bucket:** when the per-tenant, per-actor bucket is empty and its next token is at most 2 seconds away (and before the deadline), the egress client waits for it instead of failing. A Todoist search reads every task's comments, about 57 requests for Agent Coordination, so without the wait it outran the 10-request burst.
 
 ### 6.1 Credential handling
