@@ -276,6 +276,17 @@ def test_find_work_counts_comments_on_a_task_that_did_not_match_under_that_task(
     assert entries["6Jf8B0002aaaaaaa"]["matched_in"] == {"comment": 2}
 
 
+def test_find_work_lists_a_link_once_when_it_matched_in_more_than_one_way(tmp_path):
+    # The task matches by its link, its comment by the UUID: one link, one entry.
+    w = World(tmp_path, world_with(brief(), comments=(findings(),)))
+    w.work_for(REQ)
+    link = task_link("6Jf8B0001aaaaaaa", "For Muse")
+    [candidate] = w.find(f"{link} {REQ}")["candidates"]
+    [entry] = candidate["evidence"]
+    assert entry["kind"] == "task"
+    assert entry["matched_in"] == {"comment": 1, "task": 1}
+
+
 def test_find_work_reads_the_owner_account_before_searching(tmp_path):
     w = World(tmp_path, world_with(brief()))
     w.find(REQ)

@@ -652,12 +652,14 @@ class _Candidate:
         count once. Todoist has no link to a comment, so each comment that carries an
         identifier points at its task; listed one by one they repeat that task. The
         entry names the object the link is for when that object matched too (a task
-        over its comments), and ``matched_in`` counts the matches by kind.
+        over its comments), and ``matched_in`` counts the matches by kind. A link that
+        matched in more than one way (its own URL, a UUID in a comment) is still one
+        entry, under the first way it matched, which is the strongest.
         """
         ref_id = str(entry["source_ref_id"])
         if ref_id in self.seen:
             return
-        key = (*link, entry["matched_on"])
+        key = link
         existing = self.by_link.get(key)
         if existing is None:
             if len(self.evidence) >= MAX_EVIDENCE:
