@@ -101,10 +101,18 @@ def create_backup(
         raise BackupError(f"a backup named {target.name} already exists")
     nonce = secrets.token_bytes(NONCE_BYTES)
     sealed = AESGCM(backup_key(vault_key)).encrypt(nonce, _snapshot(conn), MAGIC)
-    partial = dest_dir / f".{target.name}.partial"
-    partial.unlink(missing_ok=True)
-    _write_private(partial, MAGIC + nonce + sealed)
-    os.replace(partial, target)
+    # Each run stages under its own name and publishes with link(), which refuses an
+    # existing name, so two backups in the same second (the timer and a manual run)
+    # never replace or publish each other's file.
+    partial = dest_dir / f".{target.name}.{secrets.token_hex(8)}.partial"
+    try:
+        _write_private(partial, MAGIC + nonce + sealed)
+        try:
+            os.link(partial, target)
+        except FileExistsError:
+            raise BackupError(f"a backup named {target.name} already exists") from None
+    finally:
+        partial.unlink(missing_ok=True)
     _sync_dir(dest_dir)
     return target
 
@@ -141,14 +149,19 @@ def restore_backup(source: Path, target: Path, vault_key: bytes) -> int:
     ``integrity_check``, and a schema newer than this Bosworth. An older schema is
     left as it is; ``bosworth admin restore`` migrates it, as a start would.
     """
-    if target.exists():
-        raise BackupError(f"restore target already exists: {target}")
     if not target.parent.is_dir():
         raise BackupError(f"restore directory does not exist: {target.parent}")
-    image = _open_sealed(source, vault_key)
+    # Reserve the target first (O_EXCL, 0600): a file someone else creates at that path
+    # is never opened, overwritten or cleaned up by this restore.
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise BackupError(f"restore target already exists: {target}") from None
+    os.close(fd)
 
     memory = sqlite3.connect(":memory:")
     try:
+        image = _open_sealed(source, vault_key)
         try:
             memory.deserialize(_as_rollback_journal(image))
             check = memory.execute("PRAGMA integrity_check").fetchall()
@@ -161,7 +174,7 @@ def restore_backup(source: Path, target: Path, vault_key: bytes) -> int:
             raise BackupError(
                 f"backup schema version {version} is newer than this Bosworth ({latest_version()})"
             )
-        # connect() creates the file 0600 before SQLite opens it, and sets WAL.
+        # The reserved file is empty; connect() opens it as a new database, in WAL.
         out = connect(target)
         try:
             memory.backup(out)

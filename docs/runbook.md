@@ -123,9 +123,16 @@ sudo tailscale funnel --bg --https=443 \
   http://127.0.0.1:8471/.well-known/oauth-protected-resource/bosworth/mcp
 ```
 
-**1g. AuthKit.** In the WorkOS dashboard (AuthKit, MCP settings), set the resource
-indicator to exactly `https://$TSHOST/bosworth/mcp`. Tokens are then issued with that
-`aud`, which is what Bosworth checks.
+**1g. AuthKit.** This step assumes the AuthKit environment is already set up as design
+§5.1 describes: Google sign-in on, Client ID Metadata Documents and Dynamic Client
+Registration on, and `bosworth:read` in the MCP default scopes. If the dashboard keeps a
+list of allowed redirect URIs, it must hold `https://claude.ai/api/mcp/auth_callback`
+(Claude web, Desktop, mobile) and `http://localhost/callback` and
+`http://127.0.0.1/callback` (Claude Code). WorkOS's MCP page does not say whether
+clients registered by CIMD or DCR need that list, so check it once rather than assume.
+
+Then set the resource indicator to exactly `https://$TSHOST/bosworth/mcp`. Tokens are
+then issued with that `aud`, which is what Bosworth checks.
 
 **1h. Tenant, member and pack.** `bosworth-admin` runs `bosworth admin` as the service
 user with the service's settings and vault key.
@@ -167,15 +174,21 @@ code or AuthKit change, not a host fix.
 
 ## 2. Update and roll back
 
+The block runs in a subshell with `set -e`: if the backup, the pull or the install
+fails, it stops there and the running service is left alone.
+
 ```sh
-cd /opt/bosworth
-git rev-parse --short HEAD > /tmp/bosworth-previous     # remember where you were
-sudo systemctl start bosworth-backup.service            # fresh backup first
-sudo git pull --ff-only
-sudo env UV_PYTHON_INSTALL_DIR=/opt/bosworth-python UV_PYTHON_PREFERENCE=only-managed \
-  UV_PROJECT_ENVIRONMENT=/opt/bosworth/.venv \
-  "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12
-sudo systemctl restart bosworth && curl -s http://127.0.0.1:8471/healthz; echo
+( set -eu
+  cd /opt/bosworth
+  git rev-parse --short HEAD > /tmp/bosworth-previous    # remember where you were
+  sudo systemctl start bosworth-backup.service           # fresh backup first, or stop
+  sudo git pull --ff-only
+  sudo env UV_PYTHON_INSTALL_DIR=/opt/bosworth-python UV_PYTHON_PREFERENCE=only-managed \
+    UV_PROJECT_ENVIRONMENT=/opt/bosworth/.venv \
+    "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12
+  sudo systemctl restart bosworth
+  curl -fsS http://127.0.0.1:8471/healthz; echo
+) || echo "UPDATE STOPPED at the step above: read its error before going on"
 ```
 
 Roll back to the previous commit the same way, with
@@ -199,19 +212,32 @@ systemctl list-timers bosworth-backup.timer
 Restore never writes over the live database. It writes a new file, checks it, and you
 swap files with the service stopped:
 
+The block runs in a subshell with `set -e`: if the restore fails (wrong key, damaged
+backup, `restored.db` already there) it stops before the service is touched, and any
+later failure stops it before the next step.
+
 ```sh
-A="sudo /opt/bosworth/deploy/bosworth-admin"
-B=$(sudo ls -1 /var/lib/bosworth/backups | tail -1); echo "$B"
-$A --db /var/lib/bosworth/restored.db restore "/var/lib/bosworth/backups/$B"
-sudo systemctl stop bosworth
-TS=$(date +%Y%m%d%H%M%S)    # keep the replaced database, with its WAL, beside it
-for f in bosworth.db bosworth.db-wal bosworth.db-shm; do
-  sudo test -e "/var/lib/bosworth/$f" && sudo mv "/var/lib/bosworth/$f" "/var/lib/bosworth/replaced-$TS-$f"
-done
-sudo mv /var/lib/bosworth/restored.db /var/lib/bosworth/bosworth.db
-sudo systemctl start bosworth && curl -s http://127.0.0.1:8471/healthz; echo
-$A list-tenants
+( set -eu
+  A="sudo /opt/bosworth/deploy/bosworth-admin"
+  B=$(sudo ls -1 /var/lib/bosworth/backups | grep -E '^bosworth-.*\.db\.enc$' | tail -1)
+  test -n "$B"; echo "$B"
+  $A --db /var/lib/bosworth/restored.db restore "/var/lib/bosworth/backups/$B"
+  sudo systemctl stop bosworth
+  TS=$(date +%Y%m%d%H%M%S)   # keep the replaced database, with its WAL, beside it
+  for f in bosworth.db bosworth.db-wal bosworth.db-shm; do
+    if sudo test -e "/var/lib/bosworth/$f"; then
+      sudo mv "/var/lib/bosworth/$f" "/var/lib/bosworth/replaced-$TS-$f"
+    fi
+  done
+  sudo mv /var/lib/bosworth/restored.db /var/lib/bosworth/bosworth.db
+  sudo systemctl start bosworth
+  curl -fsS http://127.0.0.1:8471/healthz; echo
+  $A list-tenants
+) || echo "RESTORE STOPPED: read the error above before going on"
 ```
+
+If it stopped after `systemctl stop`, the old files are still in place or beside it as
+`replaced-…`; move them back and start the service before trying again.
 
 Restore drill (AT-F4 on the real database, nothing swapped): run the `restore` line,
 then `$A --db /var/lib/bosworth/restored.db list-tenants`, then

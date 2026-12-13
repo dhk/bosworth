@@ -234,3 +234,44 @@ def test_backup_cli_needs_the_vault_key(tmp_path, monkeypatch, capsys):
     assert main(["admin", "--db", str(live), "backup"]) == 1
     assert "no vault key" in capsys.readouterr().err
     assert list((tmp_path / "backups").iterdir()) == []
+
+
+def _pretend_absent(monkeypatch, target: Path) -> None:
+    """Make the up-front existence check miss ``target``, as a racing writer would."""
+    real = Path.exists
+
+    def exists(self, *args, **kwargs):
+        return False if self == target else real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", exists)
+
+
+def test_backup_publish_refuses_a_target_that_appeared_meanwhile(tmp_path, monkeypatch):
+    # Copilot on PR 18: the timer and a manual backup in the same second could replace
+    # each other's file. Publishing must refuse a name that exists by then.
+    key = os.urandom(32)
+    conn = open_store(tmp_path / "live.db")
+    now = datetime(2026, 12, 13, 3, 0, tzinfo=UTC)
+    first = create_backup(conn, tmp_path, key, now=now)
+    before = first.read_bytes()
+    _pretend_absent(monkeypatch, first)
+    with pytest.raises(BackupError, match="already exists"):
+        create_backup(conn, tmp_path, key, now=now)
+    conn.close()
+    assert first.read_bytes() == before
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".partial")]
+
+
+def test_restore_never_touches_a_target_that_appeared_meanwhile(tmp_path, monkeypatch):
+    # Copilot on PR 18: restore checked the target, then opened it later, so a file
+    # created in between was overwritten, or deleted on failure.
+    key = os.urandom(32)
+    conn = open_store(tmp_path / "live.db")
+    backup = create_backup(conn, tmp_path, key)
+    conn.close()
+    target = tmp_path / "restored.db"
+    target.write_bytes(b"someone else's file")
+    _pretend_absent(monkeypatch, target)
+    with pytest.raises(BackupError, match="already exists"):
+        restore_backup(backup, target, key)
+    assert target.read_bytes() == b"someone else's file"

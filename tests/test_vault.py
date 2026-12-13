@@ -152,3 +152,14 @@ def test_log_scrubber_still_catches_secrets_split_across_format_and_args(caplog)
         log.info("Authorization: Bearer %s", piece)
         log.info("peer %s sent %s", "x", canary)
     assert piece not in caplog.text and canary not in caplog.text
+
+
+def test_log_scrubber_catches_a_secret_whose_start_sits_in_the_format(caplog):
+    # Copilot on PR 18: scrubbing the format string first left the argument's part of
+    # a split token visible after "[redacted]".
+    install_log_scrubber()
+    tail = "opaque" + os.urandom(6).hex()
+    log = logging.getLogger("bosworth.test")
+    with caplog.at_level(logging.INFO):
+        log.info("Authorization: Bearer prefix%s", tail)
+    assert tail not in caplog.text

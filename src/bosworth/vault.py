@@ -168,24 +168,25 @@ def _scrub_message(record: logging.LogRecord) -> None:
 
     Some formatters read ``args`` themselves (uvicorn's access log unpacks the tuple),
     so collapsing every record into one string breaks them. Each argument is scrubbed
-    on its own; if the joined message would still need scrubbing (a secret split
-    across the format string and an argument, such as ``"Bearer %s"``), the record is
-    collapsed into one scrubbed string after all.
+    on its own, and the parts are kept only if they join into exactly the scrubbed
+    whole message. Otherwise (a secret split across the format string and an
+    argument, such as ``"Bearer prefix%s"``) the record is collapsed into that one
+    scrubbed string.
     """
+    try:
+        message = scrub(record.getMessage())
+    except Exception:
+        message = scrub(str(record.msg))
     if isinstance(record.msg, str) and record.args:
         msg, args = scrub(record.msg), _scrub_args(record.args)
         try:
             joined = msg % args
         except Exception:
             joined = None
-        if joined is not None and scrub(joined) == joined:
+        if joined == message:
             record.msg, record.args = msg, args
             return
-    try:
-        message = record.getMessage()
-    except Exception:
-        message = str(record.msg)
-    record.msg = scrub(message)
+    record.msg = message
     record.args = None
 
 
