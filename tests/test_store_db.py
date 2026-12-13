@@ -54,7 +54,7 @@ def test_failed_migration_rolls_back(tmp_path, monkeypatch):
         with pytest.raises(Exception, match="syntax error"):
             migrate(conn)
         assert not conn.in_transaction
-        assert schema_version(conn) == 1
+        assert schema_version(conn) == bad[-2][0]
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
         assert "ok_table" not in names
     finally:

@@ -8,9 +8,11 @@ license-files = ["LICENSE"]
 authors = [{ name = "Dave Holmes-Kinsella" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "cryptography>=44",
     "httpx>=0.28",
     # Pinned exactly: 2.3.0 is past advisory GHSA-w4fh-qvv9-3v23 (design §4).
     "mcp==2.3.0",
+    "pyyaml>=6.0.2",
 ]
 
 [project.scripts]

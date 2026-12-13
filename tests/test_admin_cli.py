@@ -227,3 +227,88 @@ def test_unopenable_database_is_reported_without_a_traceback(tmp_path, capsys):
     folder.mkdir()
     assert main(["admin", "--db", str(folder), "migrate"]) == 1
     assert capsys.readouterr().err.startswith("bosworth admin: ")
+
+
+# --- connections and packs (PR 4) ---------------------------------------------------
+
+
+@pytest.fixture
+def tenant(db, capsys, tmp_path, monkeypatch):
+    from tests.conftest import write_vault_key
+
+    key = tmp_path / "vault-key"
+    write_vault_key(key)
+    monkeypatch.setenv("BOSWORTH_VAULT_KEY_FILE", str(key))
+    _, tenant_id, _ = run(db, capsys, "add-tenant", "--name", "pilot")
+    return tenant_id
+
+
+def feed_stdin(monkeypatch, text):
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(text))
+
+
+def test_connect_reads_the_credential_from_stdin(db, tenant, capsys, monkeypatch):
+    feed_stdin(monkeypatch, "cli-credential-value\n")
+    code, out, _ = run(db, capsys, "connect", "--tenant", tenant, "--actor", "todoist")
+    connection_id, state = out.split("\t")
+    assert code == 0 and connection_id.startswith("cn_") and state == "connected"
+    feed_stdin(monkeypatch, "rotated-credential-value\n")
+    code, out, _ = run(db, capsys, "connect", "--tenant", tenant, "--actor", "todoist")
+    assert out == f"{connection_id}\tcredential replaced"
+    code, out, _ = run(db, capsys, "list-connections", "--tenant", tenant)
+    assert out.startswith(f"{connection_id}\ttodoist\tunchecked\t")
+    raw = db.read_bytes() + b"".join(p.read_bytes() for p in db.parent.glob("b.db-*"))
+    assert b"cli-credential-value" not in raw and b"rotated-credential-value" not in raw
+    assert run(db, capsys, "disconnect", "--tenant", tenant, "--connection", connection_id)[:2] == (
+        0,
+        "disconnected; credential deleted",
+    )
+    code, _, err = run(db, capsys, "disconnect", "--tenant", tenant, "--connection", connection_id)
+    assert code == 1 and "no active connection" in err
+    rows = sqlite3.connect(db).execute("SELECT COUNT(*) FROM credentials").fetchone()[0]
+    assert rows == 0
+
+
+def test_connect_refusals(db, tenant, capsys, monkeypatch):
+    feed_stdin(monkeypatch, "x")
+    code, _, err = run(db, capsys, "connect", "--tenant", tenant, "--actor", "nope")
+    assert code == 1 and "no actor nope" in err
+    feed_stdin(monkeypatch, "   \n")
+    code, _, err = run(db, capsys, "connect", "--tenant", tenant, "--actor", "todoist")
+    assert code == 1 and "no credential" in err
+    monkeypatch.delenv("BOSWORTH_VAULT_KEY_FILE")
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    feed_stdin(monkeypatch, "secret")
+    code, _, err = run(db, capsys, "connect", "--tenant", tenant, "--actor", "todoist")
+    assert code == 1 and "no vault key" in err
+    assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM connections").fetchone()[0] == 0
+
+
+def test_pack_commands(db, tenant, capsys):
+    args = ("enable-pack", "--tenant", tenant, "--pack", "agent-coordination")
+    code, out, _ = run(db, capsys, *args, "--allow", "todoist=abc123")
+    assert code == 0
+    assert out.splitlines() == [
+        "pack agent-coordination enabled",
+        "no allowlist values for: drive, github (they can read nothing)",
+    ]
+    code, out, _ = run(db, capsys, "list-packs", "--tenant", tenant)
+    assert out == "agent-coordination\ttodoist\tabc123"
+    code, _, err = run(db, capsys, *args, "--allow", "todoist=not valid!")
+    assert code == 1 and "pattern" in err
+    code, _, err = run(db, capsys, *args, "--allow", "todoist")
+    assert code == 1 and "ACTOR=VALUE" in err
+    code, _, err = run(db, capsys, "enable-pack", "--tenant", tenant, "--pack", "nope")
+    assert code == 1 and "no pack nope" in err
+    # the refused calls left the earlier allowlist in place
+    assert (
+        run(db, capsys, "list-packs", "--tenant", tenant)[1]
+        == "agent-coordination\ttodoist\tabc123"
+    )
+    disable = ("disable-pack", "--tenant", tenant, "--pack", "agent-coordination")
+    assert run(db, capsys, *disable)[:2] == (0, "pack disabled")
+    code, _, err = run(db, capsys, *disable)
+    assert code == 1 and "not enabled" in err
+    assert run(db, capsys, "list-packs", "--tenant", tenant)[1] == ""

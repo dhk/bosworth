@@ -1,0 +1,19 @@
+# The one v0.1 work pack (design §12.1, decision D17): cross-agent coordination work.
+# Allowlist values (the Todoist project, the pilot Drive folder, the repositories) are
+# set per tenant with: bosworth admin enable-pack --tenant T --pack agent-coordination
+#   --allow todoist=PROJECT_ID --allow drive=FOLDER_ID --allow github=OWNER/REPO ...
+schema: 1
+id: agent-coordination
+name: Agent Coordination
+description: >-
+  Work handed between agents under the Cross-Agent Coordination Protocol, tracked in a
+  Todoist project, with briefs and findings in a Drive folder and code in GitHub.
+actors: [todoist, drive, github]
+identifiers:
+  - kind: request_uuid
+    pattern: '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+  - kind: response_uuid
+    pattern: '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+title_patterns:
+  - '^For [^|]{1,80} \| '
+  - '^From [^|]{1,80} \| '

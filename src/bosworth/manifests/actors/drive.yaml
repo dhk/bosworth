@@ -1,0 +1,44 @@
+# Google Drive actor (design §6, §12). Adapter: bosworth.adapters.drive (PR 9).
+# A service account with Viewer on one folder the owner shares with it.
+schema: 1
+id: drive
+name: Google Drive
+version: 1
+egress_hosts: [www.googleapis.com, oauth2.googleapis.com]
+operations: [check, search, fetch]
+allowlist:
+  kind: folders
+  description: Drive folder IDs this work may read, for example the pilot folder.
+  pattern: '^[A-Za-z0-9_-]{10,100}$'
+credential:
+  type: service_account
+  scopes: [https://www.googleapis.com/auth/drive.readonly]
+  setup: >-
+    Create a Google Cloud service account with a JSON key, share the pilot folder with
+    the service account's address as Viewer, then on the host run: bosworth admin
+    connect --tenant TENANT --actor drive (the JSON key is read from standard input).
+  reconnect: >-
+    Create a new key for the service account, run the connect command again, then
+    delete the old key in Google Cloud.
+recognises:
+  links:
+    - {host: docs.google.com, path: '^/document/d/[A-Za-z0-9_-]{10,100}(?:/edit)?$', object: file}
+    - {host: docs.google.com, path: '^/spreadsheets/d/[A-Za-z0-9_-]{10,100}(?:/edit)?$', object: file}
+    - {host: drive.google.com, path: '^/file/d/[A-Za-z0-9_-]{10,100}(?:/view)?$', object: file}
+    - {host: drive.google.com, path: '^/drive/folders/[A-Za-z0-9_-]{10,100}$', object: folder}
+objects:
+  file: {states: [mime_type, modified_time, head_revision_id, trashed]}
+  folder: {states: [modified_time, trashed]}
+search:
+  identifiers: [request_uuid, response_uuid]
+  free_text: true
+  max_results: 20
+links_out:
+  file: [body]
+interventions: []
+capabilities:
+  - id: drive.read
+    description: Read documents in the allowed Drive folders.
+    operations: [read]
+    risk: low
+    approval: none

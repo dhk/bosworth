@@ -1,0 +1,48 @@
+# Todoist actor (design §6, §12). Adapter: bosworth.adapters.todoist (PR 6).
+# The personal API token is full read-write; the adapter issues read requests only.
+schema: 1
+id: todoist
+name: Todoist
+version: 1
+egress_hosts: [api.todoist.com]
+operations: [check, search, fetch]
+allowlist:
+  kind: projects
+  description: Todoist project IDs this work may read, for example the Agent Coordination project.
+  pattern: '^[A-Za-z0-9]{1,40}$'
+credential:
+  type: personal_api_token
+  scopes: []
+  setup: >-
+    Copy your API token from Todoist Settings > Integrations > Developer, then on the
+    host run: bosworth admin connect --tenant TENANT --actor todoist (the token is read
+    from standard input).
+  reconnect: >-
+    Issue a new token in Todoist Settings > Integrations > Developer and run the
+    connect command again; the old token stops working when you issue the new one.
+recognises:
+  links:
+    - {host: app.todoist.com, path: '^/app/task/(?:[a-z0-9-]*-)?[A-Za-z0-9]{1,40}$', object: task}
+    - {host: app.todoist.com, path: '^/app/project/(?:[a-z0-9-]*-)?[A-Za-z0-9]{1,40}$', object: project}
+objects:
+  project: {states: [name, archived]}
+  task: {states: [completed, due, responsible_uid, section_id, comment_count]}
+  comment: {states: [posted_at]}
+search:
+  identifiers: [request_uuid, response_uuid]
+  free_text: true
+  max_results: 20
+links_out:
+  task: [description]
+  comment: [content]
+interventions:
+  - kind: task_waits_on_owner
+    object: task
+    when: {completed: false, responsible_uid: owner}
+    evidence: [completed, responsible_uid, due]
+capabilities:
+  - id: todoist.read
+    description: Read tasks and comments in the allowed Todoist projects.
+    operations: [read]
+    risk: low
+    approval: none
