@@ -98,7 +98,7 @@ sudo install -m 0644 /opt/bosworth/deploy/systemd/bosworth.service \
 sudo systemctl daemon-reload
 sudo systemctl enable --now bosworth.service bosworth-backup.timer
 systemctl --no-pager status bosworth
-curl -s http://127.0.0.1:8471/healthz; echo        # {"status":"ok",...}
+curl -sS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8471/healthz; echo  # {"status":"ok",...}
 ```
 
 **1f. Funnel.** Adds a path to port 443 beside what is there already.
@@ -205,9 +205,12 @@ fails, it stops there and the running service is left alone.
     "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12 \
     --reinstall-package bosworth
   sudo systemctl restart bosworth
-  curl -fsS http://127.0.0.1:8471/healthz; echo
+  curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8471/healthz; echo
 ) || echo "UPDATE STOPPED at the step above: read its error before going on"
 ```
+
+The health check retries for up to ten seconds: the service counts as started as soon as
+its program runs (`Type=exec`), a moment before it listens on its port.
 
 `--reinstall-package bosworth` matters: Bosworth is installed as a copy
 (`--no-editable`), and uv rebuilds that copy only when `pyproject.toml` changes, so
@@ -253,7 +256,7 @@ later failure stops it before the next step.
   done
   sudo mv /var/lib/bosworth/restored.db /var/lib/bosworth/bosworth.db
   sudo systemctl start bosworth
-  curl -fsS http://127.0.0.1:8471/healthz; echo
+  curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8471/healthz; echo
   $A list-tenants
 ) || echo "RESTORE STOPPED: read the error above before going on"
 ```
