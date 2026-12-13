@@ -8,6 +8,13 @@ commands are audited too, with a reason code and no request values (design §10)
 
 The database path comes from ``--db`` or ``BOSWORTH_DB_PATH``. ``migrate`` creates the
 file (mode 0600) if needed; every other command needs an existing, migrated database.
+
+Sources (PR 4): ``connect`` reads the credential from standard input (never from an
+argument, which would show in the process list and shell history) and seals it with
+the vault key from ``--vault-key``, ``BOSWORTH_VAULT_KEY_FILE`` or
+``$CREDENTIALS_DIRECTORY/bosworth-vault-key``. ``enable-pack`` sets the tenant's
+allowlist for a work pack, one ``--allow actor=value`` per project, folder or
+repository.
 """
 
 from __future__ import annotations
@@ -19,7 +26,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from bosworth.actors.manifest import ManifestError
+from bosworth.actors.registry import load_registry
 from bosworth.audit import AUDIT_RETENTION_DAYS, AuditEvent, SqliteAuditSink, prune_audit
+from bosworth.config import VAULT_CREDENTIAL_NAME
 from bosworth.policy import (
     ADMIN_READ,
     ADMIN_WRITE,
@@ -27,7 +37,7 @@ from bosworth.policy import (
     ROLE_PERMISSIONS,
     operator_scope,
 )
-from bosworth.store import repository
+from bosworth.store import connections, repository
 from bosworth.store.db import (
     StoreError,
     connect,
@@ -36,6 +46,7 @@ from bosworth.store.db import (
     schema_version,
     transaction,
 )
+from bosworth.vault import MAX_SECRET_BYTES, Secret, Vault, VaultError, load_key
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -75,6 +86,36 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     p.add_argument("--title", required=True)
     p.add_argument("--request-uuid", action="append", default=[], dest="request_uuids")
     p.add_argument("--label", action="append", default=[], dest="labels")
+
+    p = cmds.add_parser("connect", help="store a source credential (read from stdin)")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--actor", required=True, help="actor ID, e.g. todoist")
+    p.add_argument("--vault-key", default=None, metavar="PATH")
+
+    p = cmds.add_parser("disconnect", help="delete a source credential and revoke it")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--connection", required=True)
+
+    p = cmds.add_parser("list-connections", help="list a tenant's source connections")
+    p.add_argument("--tenant", required=True)
+
+    p = cmds.add_parser("enable-pack", help="enable a work pack with its allowlist")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--pack", required=True)
+    p.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="ACTOR=VALUE",
+        help="allowed project, folder or repository; repeat",
+    )
+
+    p = cmds.add_parser("disable-pack", help="disable a work pack for a tenant")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--pack", required=True)
+
+    p = cmds.add_parser("list-packs", help="list a tenant's enabled packs and allowlists")
+    p.add_argument("--tenant", required=True)
 
     p = cmds.add_parser("prune-audit", help="delete audit records past retention")
     p.add_argument("--days", type=int, default=AUDIT_RETENTION_DAYS)
@@ -117,6 +158,10 @@ def _failure_reason(exc: BaseException) -> str:
         return "invalid_argument"
     if isinstance(exc, sqlite3.IntegrityError):
         return "conflict"
+    if isinstance(exc, ManifestError):
+        return "manifest_error"
+    if isinstance(exc, VaultError):
+        return "vault_error"
     return "store_error"
 
 
@@ -152,6 +197,41 @@ def _open(path: str, *, create: bool) -> sqlite3.Connection:
     return conn
 
 
+def _vault_key_path(explicit: str | None) -> str:
+    path = explicit or os.environ.get("BOSWORTH_VAULT_KEY_FILE", "").strip()
+    if not path and os.environ.get("CREDENTIALS_DIRECTORY"):
+        path = os.path.join(os.environ["CREDENTIALS_DIRECTORY"], VAULT_CREDENTIAL_NAME)
+    if not path:
+        raise CommandRefused(
+            "no vault key: pass --vault-key or set BOSWORTH_VAULT_KEY_FILE", "no_vault_key"
+        )
+    return path
+
+
+def _read_secret() -> Secret:
+    """The credential from standard input; prompted without echo on a terminal."""
+    if sys.stdin.isatty():
+        raw = getpass.getpass("credential (input hidden): ")
+    else:
+        raw = sys.stdin.read(MAX_SECRET_BYTES + 1)
+    raw = raw.strip()
+    if not raw:
+        raise CommandRefused("no credential on standard input", "invalid_argument")
+    if len(raw.encode("utf-8")) > MAX_SECRET_BYTES:
+        raise CommandRefused("credential is too large", "invalid_argument")
+    return Secret(raw)
+
+
+def _parse_allow(items: list[str]) -> dict[str, list[str]]:
+    allow: dict[str, list[str]] = {}
+    for item in items:
+        actor_id, sep, value = item.partition("=")
+        if not sep or not actor_id or not value:
+            raise CommandRefused("--allow takes ACTOR=VALUE", "invalid_argument")
+        allow.setdefault(actor_id.strip(), []).append(value.strip())
+    return allow
+
+
 def run(args: argparse.Namespace) -> int:
     path = args.db or os.environ.get("BOSWORTH_DB_PATH", "").strip()
     if not path:
@@ -166,7 +246,15 @@ def run(args: argparse.Namespace) -> int:
         audit = SqliteAuditSink(conn)
         try:
             return _dispatch(conn, audit, actor, command, args)
-        except (CommandRefused, StoreError, ValueError, OSError, sqlite3.Error) as exc:
+        except (
+            CommandRefused,
+            StoreError,
+            ValueError,
+            OSError,
+            sqlite3.Error,
+            ManifestError,
+            VaultError,
+        ) as exc:
             _audit_failure(conn, audit, actor, command, exc)
             return _fail(str(exc))
     finally:
@@ -213,13 +301,63 @@ def _dispatch(
     if args.tenant not in known:
         raise CommandRefused(f"no tenant {args.tenant}", "unknown_tenant")
 
-    if command == "list-members":
+    if command in ("list-members", "list-connections", "list-packs"):
         scope = operator_scope(
             tenant_id=args.tenant, operation=ADMIN_READ, audit=audit, actor=actor
         )
-        for m in repository.list_members(conn, scope):
-            state = f"revoked {m.revoked_at}" if m.revoked_at else "active"
-            print(f"{m.issuer}\t{m.subject}\t{m.role}\t{state}")
+        if command == "list-members":
+            for m in repository.list_members(conn, scope):
+                state = f"revoked {m.revoked_at}" if m.revoked_at else "active"
+                print(f"{m.issuer}\t{m.subject}\t{m.role}\t{state}")
+        elif command == "list-connections":
+            for c in connections.list_connections(conn, scope, include_revoked=True):
+                print(
+                    f"{c.connection_id}\t{c.provider}\t{c.status}\t"
+                    f"checked {c.last_checked_at or '-'}\texpires {c.expires_at or '-'}"
+                )
+        else:
+            for pack_id, allow in connections.enabled_packs(conn, scope).items():
+                for actor_id in sorted(allow) or ["-"]:
+                    values = ",".join(sorted(allow.get(actor_id, ()))) or "-"
+                    print(f"{pack_id}\t{actor_id}\t{values}")
+        return EXIT_OK
+
+    if command == "connect":
+        # Read everything that can fail before minting a write scope.
+        registry = load_registry()
+        if registry.actor(args.actor) is None:
+            raise CommandRefused(f"no actor {args.actor}", "unknown_actor")
+        vault = Vault(load_key(_vault_key_path(args.vault_key)))
+        secret = _read_secret()
+        scope = operator_scope(
+            tenant_id=args.tenant, operation=ADMIN_WRITE, audit=audit, actor=actor
+        )
+        connection, replaced = connections.connect_source(
+            conn, scope, vault, registry, actor_id=args.actor, secret=secret
+        )
+        print(f"{connection.connection_id}\t{'credential replaced' if replaced else 'connected'}")
+        return EXIT_OK
+
+    if command in ("enable-pack", "disable-pack"):
+        registry = load_registry()
+        pack = registry.pack(args.pack)
+        if pack is None and command == "enable-pack":
+            raise CommandRefused(f"no pack {args.pack}", "unknown_pack")
+        allow = _parse_allow(args.allow) if command == "enable-pack" else {}
+        scope = operator_scope(
+            tenant_id=args.tenant, operation=ADMIN_WRITE, audit=audit, actor=actor
+        )
+        if command == "disable-pack":
+            if not connections.disable_pack(conn, scope, args.pack):
+                return _fail("that pack is not enabled")
+            print("pack disabled")
+            return EXIT_OK
+        assert pack is not None  # noqa: S101 - refused above
+        cleaned = connections.enable_pack(conn, scope, registry, pack, allow)
+        missing = [a for a in pack.actors if not cleaned.get(a)]
+        print(f"pack {pack.id} enabled")
+        if missing:
+            print(f"no allowlist values for: {', '.join(missing)} (they can read nothing)")
         return EXIT_OK
 
     scope = operator_scope(tenant_id=args.tenant, operation=ADMIN_WRITE, audit=audit, actor=actor)
@@ -234,6 +372,11 @@ def _dispatch(
         if not changed:
             return _fail("no active membership for that principal")
         print("membership revoked")
+        return EXIT_OK
+    if command == "disconnect":
+        if not connections.disconnect_source(conn, scope, args.connection):
+            return _fail("no active connection with that ID in this tenant")
+        print("disconnected; credential deleted")
         return EXIT_OK
     if command == "add-work":
         identifiers = [("request_uuid", v) for v in args.request_uuids]

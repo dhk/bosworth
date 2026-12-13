@@ -15,6 +15,12 @@ Rules:
 * With the ``authkit_jwks`` verifier, ``BOSWORTH_JWKS_URL`` is required (https in
   production). Bosworth does not guess the issuer's JWKS location.
 * ``BOSWORTH_RATE_LIMIT_PER_MINUTE`` caps requests per principal (default 60).
+* ``BOSWORTH_DB_PATH`` is the SQLite file. Required in production; without it (in
+  development and test) the server registers no tools.
+* ``BOSWORTH_VAULT_KEY_FILE`` is the credential vault key (design §6.1). It defaults to
+  ``$CREDENTIALS_DIRECTORY/bosworth-vault-key``, where systemd puts an encrypted
+  credential (decision D6). Required whenever ``BOSWORTH_DB_PATH`` is set. Only the
+  path is read here; the key file itself is read when the app is built.
 * The resource URL is the canonical MCP endpoint: ``<scheme>://<host>/mcp`` with no
   trailing slash, query, fragment or user info. The same string later becomes the
   protected-resource ``resource``, the expected ``aud`` and the SDK's
@@ -45,6 +51,7 @@ DEFAULT_VERIFIER = "authkit_jwks"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 DEFAULT_RATE_LIMIT_PER_MINUTE = 60
+VAULT_CREDENTIAL_NAME = "bosworth-vault-key"
 MAX_RATE_LIMIT_PER_MINUTE = 100_000
 MCP_PATH = "/mcp"
 
@@ -69,6 +76,8 @@ class Settings:
     port: int
     jwks_url: str | None = None
     rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
+    db_path: str | None = None
+    vault_key_file: str | None = None
 
     @property
     def is_production(self) -> bool:
@@ -175,6 +184,24 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                     f"{MAX_RATE_LIMIT_PER_MINUTE}"
                 )
 
+    db_path = source.get("BOSWORTH_DB_PATH", "").strip() or None
+    if production and db_path is None:
+        problems.append("BOSWORTH_DB_PATH is required in production")
+    if db_path is not None and db_path != ":memory:" and not db_path.startswith("/"):
+        problems.append("BOSWORTH_DB_PATH must be an absolute path")
+
+    vault_key_file = source.get("BOSWORTH_VAULT_KEY_FILE", "").strip() or None
+    credentials_dir = source.get("CREDENTIALS_DIRECTORY", "").strip()
+    if vault_key_file is None and credentials_dir:
+        vault_key_file = f"{credentials_dir.rstrip('/')}/{VAULT_CREDENTIAL_NAME}"
+    if db_path is not None and vault_key_file is None:
+        problems.append(
+            "BOSWORTH_VAULT_KEY_FILE is required (or CREDENTIALS_DIRECTORY holding "
+            f"{VAULT_CREDENTIAL_NAME}) when BOSWORTH_DB_PATH is set"
+        )
+    if vault_key_file is not None and not vault_key_file.startswith("/"):
+        problems.append("BOSWORTH_VAULT_KEY_FILE must be an absolute path")
+
     host = source.get("BOSWORTH_HOST", DEFAULT_HOST).strip() or DEFAULT_HOST
     port = DEFAULT_PORT
     raw_port = source.get("BOSWORTH_PORT")
@@ -199,4 +226,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         port=port,
         jwks_url=jwks_url,
         rate_limit_per_minute=rate_limit,
+        db_path=db_path,
+        vault_key_file=vault_key_file,
     )

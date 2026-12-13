@@ -1,0 +1,56 @@
+# GitHub actor (design §6, §12). Adapter: bosworth.adapters.github (PR 8).
+# A GitHub App installed on the allowed repositories; one-hour installation tokens.
+schema: 1
+id: github
+name: GitHub
+version: 1
+egress_hosts: [api.github.com]
+operations: [check, search, fetch]
+allowlist:
+  kind: repositories
+  description: Repositories this work may read, as owner/name.
+  pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$'
+credential:
+  type: github_app_installation
+  scopes: [metadata:read, contents:read, issues:read, pull_requests:read, actions:read]
+  setup: >-
+    Create a GitHub App with read-only Metadata, Contents, Issues, Pull requests and
+    Actions permissions, install it on the allowed repositories, then on the host run:
+    bosworth admin connect --tenant TENANT --actor github (the app ID, installation ID
+    and private key are read from standard input).
+  reconnect: >-
+    Generate a new private key for the GitHub App, run the connect command again, then
+    delete the old key in the app settings.
+recognises:
+  identifiers:
+    - {name: commit_sha, pattern: '^[0-9a-f]{40}$', object: commit}
+  links:
+    - {host: github.com, path: '^/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/pull/[0-9]{1,9}$', object: pull_request}
+    - {host: github.com, path: '^/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/issues/[0-9]{1,9}$', object: issue}
+    - {host: github.com, path: '^/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/commit/[0-9a-f]{7,40}$', object: commit}
+objects:
+  pull_request: {states: [state, merged, merge_commit_sha, head_sha, base, checks, review_requested]}
+  issue: {states: [state, assignees]}
+  commit: {states: [checks]}
+search:
+  identifiers: [request_uuid, response_uuid]
+  free_text: true
+  max_results: 20
+links_out:
+  pull_request: [body]
+  issue: [body]
+interventions:
+  - kind: review_requested_from_owner
+    object: pull_request
+    when: {state: open, review_requested: true}
+    evidence: [state, review_requested, head_sha]
+  - kind: checks_failed
+    object: pull_request
+    when: {state: open, checks: failure}
+    evidence: [state, checks, head_sha]
+capabilities:
+  - id: github.read
+    description: Read pull requests, issues, commits and check results in the allowed repositories.
+    operations: [read]
+    risk: low
+    approval: none

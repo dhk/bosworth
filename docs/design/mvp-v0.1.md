@@ -557,13 +557,13 @@ Each PR is small, tested in CI, and opened as a draft for owner review. Nothing 
 | 4 | Actors, packs, registry and vault: actor manifest and work pack schemas and loaders, capability manifest, connections, AES-GCM vault, adapter contract with fake actors, `list_capabilities`, `get_connection_status` | 3 | AT-D9, AT-D10, AT-D13, AT-D16 | D6, D16, D17 |
 | 5 | Deploy early: systemd unit, Funnel, AuthKit live config, backups, first runbook; real client connects to capability tools | 4 | AT-B4, AT-F4 | D3, D4 |
 | 6 | Todoist actor (manifest + read-only adapter) using the personal token | 4 | Adapter contract tests with sanitized recorded fixtures; AT-D11, AT-D14 | D8 |
-| 7 | GitHub actor (manifest + read-only adapter) via GitHub App installation tokens | 4 | As above; AT-D12 | D9 |
-| 8 | Drive actor (manifest + read-only adapter) | 4 | As above; AT-D3 | D7 |
-| 9 | Manifest-driven resolver and artifact registry: `find_work` with routing-miss log, `get_work_trail`, relationships, interventions; full fixture suite | 6, 7, 8 (fakes allow starting after 4) | AT-D1–D5, AT-D15, AT-E4 | D11 |
-| 10 | Assembler: `assemble_context`, manifests, change detection | 9 | AT-E2 (fixture form) | D12 |
-| 11 | Live acceptance and release: AT-C1–C5, AT-E1–E3, AT-B6, AT-F5, AT-F7, AT-F8; HANDOFF and README updated with what passed | 5, 10 | Live evidence | D15, approval to use live data |
+| 7 | Manifest-driven resolver and artifact registry, working on Todoist alone: `find_work` with routing-miss log, `get_work_trail`, relationships, interventions; fixture suite with fake actors for the other sources | 6 | AT-D1, AT-D2, AT-D4, AT-D5, AT-D15, AT-E4 | D11 |
+| 8 | GitHub actor (manifest + read-only adapter) via GitHub App installation tokens; joins the resolver with no core change | 7 | As PR 6; AT-D12 | D9 |
+| 9 | Drive actor (manifest + read-only adapter); joins the resolver with no core change | 7 | As PR 6; AT-D3 | D7 |
+| 10 | Assembler: `assemble_context`, manifests, change detection | 7 | AT-E2 (fixture form) | D12 |
+| 11 | Live acceptance and release: AT-C1–C5, AT-E1–E3, AT-B6, AT-F5, AT-F7, AT-F8; HANDOFF and README updated with what passed | 5, 8, 9, 10 | Live evidence | D15, approval to use live data |
 
-Deploying in PR 5, before the source adapters, proves the riskiest assumption (a real client completing OAuth against this server) before most of the building.
+Deploying in PR 5, before the source adapters, proves the riskiest assumption (a real client completing OAuth against this server) before most of the building. On 2026-12-12 the owner chose Todoist first: the Todoist actor and then trail recovery on Todoist alone come straight after PR 5, so a real work trail can be tried before GitHub and Drive are built.
 
 ## 18. Open questions to settle during implementation
 

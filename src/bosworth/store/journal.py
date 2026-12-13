@@ -22,7 +22,13 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from bosworth.policy import ADMIN_WRITE, CONTEXT_ASSEMBLE, WORK_READ, TenantScope
+from bosworth.policy import (
+    ADMIN_WRITE,
+    CONNECTIONS_READ,
+    CONTEXT_ASSEMBLE,
+    WORK_READ,
+    TenantScope,
+)
 from bosworth.store.db import transaction, utc_now
 
 EVENT_TYPES: frozenset[str] = frozenset(
@@ -46,7 +52,10 @@ EVENT_TYPES: frozenset[str] = frozenset(
 ORIGINS: frozenset[str] = frozenset({"observed", "imported"})
 
 # Scopes that may record what Bosworth observes while serving a read, plus the operator.
-RECORDING_OPERATIONS: frozenset[str] = frozenset({WORK_READ, CONTEXT_ASSEMBLE, ADMIN_WRITE})
+# ``connections:read`` records a connection's status changing when it runs a check.
+RECORDING_OPERATIONS: frozenset[str] = frozenset(
+    {WORK_READ, CONTEXT_ASSEMBLE, CONNECTIONS_READ, ADMIN_WRITE}
+)
 
 MAX_SUMMARY_BYTES = 8 * 1024
 MAX_PAYLOAD_BYTES = 64 * 1024
