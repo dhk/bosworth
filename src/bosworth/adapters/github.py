@@ -413,10 +413,10 @@ class GitHubAdapter:
                     found.append(hit)
                     if len(found) >= limit:
                         return SearchResult(tuple(found), partial=True)
-        except EgressFailed:
+        except EgressFailed as exc:
             if not found:
                 raise  # nothing read: the source failed, it did not answer in part
-            return SearchResult(tuple(found), partial=True)
+            return SearchResult(tuple(found), partial=True, stopped_by=exc.reason)
         return SearchResult(tuple(found), partial=partial)
 
     def _hit(

@@ -19,6 +19,7 @@ the recorded requests.
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import threading
@@ -40,6 +41,8 @@ RETRY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 # Per tenant and actor. Below every provider's published limit (design §6).
 BUCKET_RATE_PER_SECOND = 5.0
 BUCKET_BURST = 10
+# An empty bucket is waited for when its next token is this close; longer fails at once.
+MAX_LIMITER_WAIT_SECONDS = 2.0
 
 
 class EgressRefused(Exception):
@@ -86,6 +89,18 @@ class TokenBucket:
                 return False
             self._state[key] = (tokens - 1, now)
             return True
+
+    def wait_for(self, key: tuple[str, str]) -> float:
+        """Seconds until ``take`` would succeed for ``key``; infinite if it never will."""
+        now = self._clock()
+        with self._lock:
+            tokens, last = self._state.get(key, (self._burst, now))
+        tokens = min(self._burst, tokens + (now - last) * self._rate)
+        if tokens >= 1:
+            return 0.0
+        if self._burst < 1 or self._rate <= 0:
+            return math.inf
+        return (1 - tokens) / self._rate
 
 
 def _retry_after(value: str | None, now: float) -> float | None:
@@ -200,7 +215,13 @@ class EgressClient:
             if self._clock() >= self._deadline:
                 raise EgressFailed("deadline")
             if not self._bucket.take(self._key):
-                raise EgressFailed("rate_limited")
+                # A short wait for the next token beats failing a search part-way; a long
+                # one, or one that cannot fit before the deadline, still fails at once.
+                wait = self._bucket.wait_for(self._key)
+                if wait > MAX_LIMITER_WAIT_SECONDS or self._clock() + wait >= self._deadline:
+                    raise EgressFailed("rate_limited")
+                self._sleep(wait)
+                continue
             remaining = max(0.1, min(TIMEOUT_SECONDS, self._deadline - self._clock()))
             try:
                 with self._client.stream(

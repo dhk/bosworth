@@ -10,7 +10,7 @@ import pytest
 
 import bosworth.adapters.todoist as todoist
 from bosworth.actors.contract import OutsidePack, SearchResult, SourceError, SourceObject
-from bosworth.actors.egress import EgressRefused
+from bosworth.actors.egress import EgressFailed, EgressRefused, TokenBucket
 from bosworth.actors.registry import load_registry
 from tests._todoist import (
     EVIL,
@@ -156,6 +156,67 @@ def test_search_stops_at_the_deadline_with_what_it_has():
     fake = FakeTodoist()
     result = ADAPTER.search(context(fake, deadline=4.0, clock=clock), REQUEST_UUID)
     assert result.partial
+
+
+def _busy_world(comments_on_first: int, *, later_title: str = f"Later {REQUEST_UUID}") -> dict:
+    """One task whose handoff comments all carry the UUID, then a later task that does too."""
+    from tests._todoist import default_world
+
+    world = default_world()
+    world["comments"] = [
+        _comment(f"6Jf8H{n:04d}aaaaaa", "6Jf8T0001aaaaaaa", f"Handoff {n} | {REQUEST_UUID}")
+        for n in range(comments_on_first)
+    ]
+    world["tasks"].append(_task("6Jf8T0009aaaaaaa", IN, later_title))
+    return world
+
+
+def test_search_counts_its_limit_by_task_not_by_comment():
+    # Live on lobster: one task's 19 handoff comments used up all 20 places, so a later
+    # task with the same UUID was never read and the source showed "partial".
+    fake = FakeTodoist(world=_busy_world(30))
+    result = ADAPTER.search(context(fake), REQUEST_UUID, limit=20)
+    ids = {o.native_id for o in result.objects}
+    assert "6Jf8T0009aaaaaaa" in ids
+    assert sum(o.kind == "comment" for o in result.objects) == 30
+    assert not result.partial
+
+
+def test_one_tasks_matching_comments_stop_at_a_cap_and_say_so():
+    fake = FakeTodoist(world=_busy_world(todoist.MAX_COMMENTS_PER_TASK + 5))
+    result = ADAPTER.search(context(fake), REQUEST_UUID, limit=20)
+    comments = [o for o in result.objects if o.kind == "comment"]
+    assert len(comments) == todoist.MAX_COMMENTS_PER_TASK
+    assert "6Jf8T0009aaaaaaa" in {o.native_id for o in result.objects}  # still read on
+    assert result.partial
+
+
+def test_search_that_finds_exactly_the_limit_is_complete():
+    fake = FakeTodoist()  # two tasks match: one by its text, one by a comment
+    result = ADAPTER.search(context(fake), REQUEST_UUID, limit=2)
+    assert len({o.native_id for o in result.objects}) == 2
+    assert not result.partial
+
+
+def _limited(fake: FakeTodoist, burst: int):
+    ctx = context(fake)
+    http = ctx.http
+    http._bucket = TokenBucket(rate=0.0001, burst=burst)  # never refills in a test's time
+    return ctx
+
+
+def test_search_stopped_by_the_rate_limiter_says_so():
+    fake = FakeTodoist()
+    result = ADAPTER.search(_limited(fake, 2), REQUEST_UUID)  # tasks page, one comments page
+    assert result.objects  # the first task matched on its own text
+    assert result.partial and result.stopped_by == "rate_limited"
+
+
+def test_search_stopped_before_it_found_anything_fails():
+    fake = FakeTodoist()
+    with pytest.raises(EgressFailed) as caught:
+        ADAPTER.search(_limited(fake, 0), REQUEST_UUID)
+    assert caught.value.reason == "rate_limited"
 
 
 @pytest.mark.parametrize("text", ["", "   ", "x" * 201])

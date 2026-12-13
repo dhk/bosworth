@@ -250,7 +250,8 @@ class _Sources:
             self.mark(actor.id, "failed")
             return ()
         if result.partial:
-            self.mark(actor.id, "partial")
+            limited = result.stopped_by == "rate_limited"
+            self.mark(actor.id, "rate_limited" if limited else "partial")
         return tuple(
             o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
         )
@@ -478,6 +479,8 @@ class _Builder:
         )
         if ref.source_ref_id not in self.items and len(self.items) >= MAX_ARTIFACTS:
             self.full = True
+            # Evidence this source returned is being dropped: its answer is not complete.
+            self.sources.mark(actor.id, "partial")
             return None
         declared = actor.manifest.objects.get(obj.kind, ())
         stage, named = self._stage_of(obj)
@@ -889,6 +892,10 @@ def find_work(
                     }
                     if entry not in unregistered:
                         unregistered.append(entry)
+
+        # Hits cut to the limit: each source whose hit was dropped answered only in part.
+        for dropped in unregistered[MAX_LIMIT:]:
+            sources.mark(str(dropped["provider"]), "partial")
 
         ranked = sorted(candidates.values(), key=lambda c: (c.rank, c.work.created_at))
         top = [c for c in ranked if ranked and c.rank == ranked[0].rank]

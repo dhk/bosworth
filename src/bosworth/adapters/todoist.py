@@ -71,6 +71,7 @@ READ_ENDPOINTS: tuple[re.Pattern[str], ...] = (
 
 PAGE_SIZE = 200  # Todoist's maximum page size
 MAX_PAGES = 10  # per listing: up to 2,000 tasks or comments
+MAX_COMMENTS_PER_TASK = 50  # matching comments kept per task in a search
 MAX_QUERY = 200
 
 
@@ -183,10 +184,43 @@ class TodoistAdapter:
         return native_id_from_path(path)
 
     def search(self, ctx: AdapterContext, text: str, *, limit: int = 20) -> SearchResult:
+        """Find tasks and comments holding ``text`` in the pack's projects.
+
+        ``limit`` counts work items, not hits: a task and every matching comment on it
+        are one item, as are a project's own matching comments. A long handoff thread
+        whose every comment carries the request UUID therefore cannot crowd out a later
+        task. A task's matching comments stop at MAX_COMMENTS_PER_TASK.
+        """
         needle = (text or "").strip().lower()
         if not needle or len(needle) > MAX_QUERY:
             return SearchResult(())
         found: list[SourceObject] = []
+        items: set[tuple[str, str]] = set()
+        partial = False
+
+        def admit(item: tuple[str, str]) -> bool:
+            if item in items:
+                return True
+            if len(items) >= limit:
+                return False
+            items.add(item)
+            return True
+
+        def comments(project_id: str, item: tuple[str, str], task_id: str | None) -> bool:
+            nonlocal partial
+            kept = 0
+            for comment in self._comments(ctx, project_id, task_id=task_id):
+                if needle not in comment.text.lower():
+                    continue
+                if kept >= MAX_COMMENTS_PER_TASK:
+                    partial = True
+                    break
+                if not admit(item):
+                    return False
+                found.append(comment)
+                kept += 1
+            return True
+
         try:
             for project_id in sorted(ctx.allowlist):
                 project_id = _check_id(project_id)
@@ -195,23 +229,23 @@ class TodoistAdapter:
                         task = self._task(raw, comment_count=None)
                         if task is None or task.container != project_id:
                             continue
+                        item = ("task", task.native_id)
                         if needle in f"{task.title}\n{task.text}".lower():
-                            found.append(task)
-                            if len(found) >= limit:
+                            if not admit(item):
                                 return SearchResult(tuple(found), partial=True)
-                        for comment in self._comments(ctx, project_id, task_id=task.native_id):
-                            if needle in comment.text.lower():
-                                found.append(comment)
-                                if len(found) >= limit:
-                                    return SearchResult(tuple(found), partial=True)
-                for comment in self._comments(ctx, project_id):  # project-level comments
-                    if needle in comment.text.lower():
-                        found.append(comment)
-                        if len(found) >= limit:
+                            found.append(task)
+                        if not comments(project_id, item, task.native_id):
                             return SearchResult(tuple(found), partial=True)
-        except (EgressFailed, _PageLimit):
+                # Project-level comments.
+                if not comments(project_id, ("project", project_id), None):
+                    return SearchResult(tuple(found), partial=True)
+        except EgressFailed as exc:
+            if not found:
+                raise  # nothing to show: the caller reports the source as failed
+            return SearchResult(tuple(found), partial=True, stopped_by=exc.reason)
+        except _PageLimit:
             return SearchResult(tuple(found), partial=True)
-        return SearchResult(tuple(found))
+        return SearchResult(tuple(found), partial=partial)
 
     def fetch(
         self, ctx: AdapterContext, kind: str, native_id: str, *, link: str | None = None

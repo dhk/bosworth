@@ -161,6 +161,28 @@ def test_rate_limited_requests_are_not_sent():
     assert len(calls) == 1
 
 
+def test_an_empty_bucket_is_waited_for_briefly_rather_than_failing():
+    clock = Clock()
+    bucket = TokenBucket(rate=2.0, burst=1, clock=clock)
+    calls = []
+    with client(lambda r: calls.append(r) or ok(r), clock, bucket=bucket) as http:
+        http.get(f"https://{HOST}/a")
+        http.get(f"https://{HOST}/b")  # the bucket refills in half a second
+    assert len(calls) == 2
+    assert clock.slept == [pytest.approx(0.5)]
+
+
+def test_a_bucket_wait_that_would_pass_the_deadline_fails_at_once():
+    clock = Clock()
+    bucket = TokenBucket(rate=2.0, burst=1, clock=clock)
+    calls = []
+    with client(lambda r: calls.append(r) or ok(r), clock, deadline=0.3, bucket=bucket) as http:
+        http.get(f"https://{HOST}/a")
+        with pytest.raises(EgressFailed, match="rate_limited"):
+            http.get(f"https://{HOST}/b")
+    assert len(calls) == 1 and clock.slept == []
+
+
 def test_retry_after_longer_than_our_backoff_is_honoured():
     clock = Clock()
     answers = iter([httpx.Response(429, headers={"retry-after": "12"}), httpx.Response(200)])
