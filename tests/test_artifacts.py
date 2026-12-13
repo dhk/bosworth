@@ -180,3 +180,38 @@ def test_observed_work_is_keyed_by_uuids_only_and_never_doubled(db):
     assert not created and second.work_id == first.work_id
     assert repository.add_observed_identifier(conn, a, first.work_id, "response_uuid", "r1")
     assert not repository.add_observed_identifier(conn, a, first.work_id, "response_uuid", "r1")
+
+
+def test_writes_refuse_another_tenants_artifact(db):
+    """Copilot finding on PR 25: the status upsert keyed only on the reference, so
+    tenant A could overwrite tenant B's fetch status."""
+    conn, (a, b) = db
+    theirs = ref(conn, b)
+    observe(conn, b, theirs)
+    with pytest.raises(ValueError, match="this tenant"):
+        artifacts.record_fetch_failure(conn, a, theirs, "not_found")
+    with pytest.raises(ValueError, match="this tenant"):
+        observe(conn, a, theirs)
+    assert artifacts.fetch_status(conn, b, theirs) == "ok"
+    assert artifacts.version_count(conn, b, theirs) == 1
+
+
+def test_latest_follows_fetch_order_not_insert_order(db):
+    """Copilot finding on PR 25: re-reading an older state in the same second as a
+    newer one must make the older state current again."""
+    conn, (a, _) = db
+    r = ref(conn, a)
+    observe(conn, a, r, completed=False, now="2026-12-13T08:00:00Z")
+    observe(conn, a, r, completed=True, now="2026-12-13T08:00:01Z")
+    observe(conn, a, r, completed=False, now="2026-12-13T08:00:01Z")
+    assert artifacts.latest(conn, a, r).facts["state"]["completed"] is False
+
+
+def test_an_unavailable_read_is_kept_until_a_good_read(db):
+    conn, (a, _) = db
+    r = ref(conn, a)
+    observe(conn, a, r)
+    artifacts.record_fetch_failure(conn, a, r, "unavailable")
+    assert artifacts.fetch_status(conn, a, r) == "unavailable"
+    observe(conn, a, r)
+    assert artifacts.fetch_status(conn, a, r) == "ok"

@@ -10,10 +10,12 @@ What Bosworth learns about it is kept here:
 * ``observations``: the typed facts of a version, with when they were first seen and
   last fetched. Seeing the same version again moves ``fetched_at`` forward and adds no
   row, so resolving unchanged sources again leaves every count unchanged (AT-E4).
-* ``source_status``: the last fetch outcome, ``ok``, ``not_found`` or ``inaccessible``.
-  A failed fetch never deletes a version (AT-D5).
+* ``source_status``: the last fetch outcome, ``ok``, ``not_found``, ``inaccessible`` or
+  ``unavailable`` (an outage). A failed fetch never deletes a version (AT-D5).
 * ``relationships`` and ``relationship_evidence``: typed edges between artifacts, each
   with its verification state and the observations that support it.
+* ``trail_resolutions``: when a work's trail was last resolved live and what that left
+  open (missing links, links outside the pack, an incomplete result).
 * ``routing_misses``: ``find_work`` queries that found nothing or a tie, recorded as a
   hash and a length, never the text (AT-D15).
 
@@ -38,7 +40,7 @@ RELATIONSHIP_TYPES: frozenset[str] = frozenset(
     {"links_to", "mentions_identifier", "derived_from", "supersedes", "duplicate_candidate"}
 )
 VERIFICATIONS: frozenset[str] = frozenset({"verified", "asserted", "candidate", "conflicting"})
-FETCH_STATUSES: frozenset[str] = frozenset({"ok", "not_found", "inaccessible"})
+FETCH_STATUSES: frozenset[str] = frozenset({"ok", "not_found", "inaccessible", "unavailable"})
 MISS_REASONS: frozenset[str] = frozenset({"no_candidate", "ambiguous"})
 
 
@@ -81,6 +83,16 @@ def _require(scope: TenantScope) -> None:
         raise PermissionError(f"scope for {scope.operation} cannot record observations")
 
 
+def _own(conn: sqlite3.Connection, scope: TenantScope, source_ref_id: str) -> None:
+    """Refuse a reference that is not this tenant's: every write is keyed on it."""
+    row = conn.execute(
+        "SELECT 1 FROM source_refs WHERE tenant_id = ? AND source_ref_id = ?",
+        (scope.tenant_id, source_ref_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError("not this tenant's artifact")
+
+
 def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -119,6 +131,7 @@ def record_observation(
     digest = content_hash(title=title, location=location, facts=facts, body=body)
     now = now or utc_now()
     with transaction(conn):
+        _own(conn, scope, source_ref_id)
         had_version = (
             conn.execute(
                 "SELECT 1 FROM artifact_versions WHERE tenant_id = ? AND source_ref_id = ? LIMIT 1",
@@ -155,10 +168,12 @@ def record_observation(
             )
         conn.execute(
             "INSERT INTO observations (obs_id, tenant_id, source_ref_id, version_id, kind,"
-            " facts_json, provenance, connection_id, observed_at, fetched_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, 'source_fact', ?, ?, ?)"
+            " facts_json, provenance, connection_id, observed_at, fetched_at, fetch_seq)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'source_fact', ?, ?, ?,"
+            " (SELECT ifnull(max(fetch_seq), 0) + 1 FROM observations"
+            "  WHERE tenant_id = ? AND source_ref_id = ?))"
             " ON CONFLICT (tenant_id, source_ref_id, version_id, provenance)"
-            " DO UPDATE SET fetched_at = excluded.fetched_at",
+            " DO UPDATE SET fetched_at = excluded.fetched_at, fetch_seq = excluded.fetch_seq",
             (
                 f"ob_{uuid.uuid4().hex}",
                 scope.tenant_id,
@@ -169,6 +184,8 @@ def record_observation(
                 connection_id,
                 now,
                 now,
+                scope.tenant_id,
+                source_ref_id,
             ),
         )
         obs_id = conn.execute(
@@ -198,7 +215,8 @@ def _set_status(
     conn.execute(
         "INSERT INTO source_status (source_ref_id, tenant_id, status, checked_at)"
         " VALUES (?, ?, ?, ?) ON CONFLICT (source_ref_id)"
-        " DO UPDATE SET status = excluded.status, checked_at = excluded.checked_at",
+        " DO UPDATE SET status = excluded.status, checked_at = excluded.checked_at"
+        " WHERE source_status.tenant_id = excluded.tenant_id",
         (source_ref_id, scope.tenant_id, status, now),
     )
 
@@ -211,12 +229,14 @@ def record_fetch_failure(
     *,
     now: str | None = None,
 ) -> None:
-    """The source said the object is gone (``not_found``) or refused it
-    (``inaccessible``). Earlier versions and observations are kept."""
+    """The source said the object is gone (``not_found``), refused it
+    (``inaccessible``), or could not be read (``unavailable``, an outage). Earlier
+    versions and observations are kept."""
     _require(scope)
     if status not in FETCH_STATUSES - {"ok"}:
         raise ValueError(f"unknown fetch failure: {status}")
     with transaction(conn):
+        _own(conn, scope, source_ref_id)
         current = latest(conn, scope, source_ref_id)
         _set_status(conn, scope, source_ref_id, status, now or utc_now())
         journal.append_event(
@@ -239,14 +259,14 @@ def fetch_status(conn: sqlite3.Connection, scope: TenantScope, source_ref_id: st
 
 
 def latest(conn: sqlite3.Connection, scope: TenantScope, source_ref_id: str) -> Current | None:
-    """The most recently fetched observation of the artifact, if any."""
+    """The most recently read observation of the artifact, if any."""
     row = conn.execute(
         "SELECT o.obs_id, o.version_id, o.facts_json, o.observed_at, o.fetched_at,"
         " v.title, v.location FROM observations o"
         " JOIN artifact_versions v ON v.version_id = o.version_id"
         " WHERE o.tenant_id = ? AND v.tenant_id = ? AND o.source_ref_id = ?"
         " AND o.provenance = 'source_fact'"
-        " ORDER BY o.fetched_at DESC, o.rowid DESC LIMIT 1",
+        " ORDER BY o.fetch_seq DESC LIMIT 1",
         (scope.tenant_id, scope.tenant_id, source_ref_id),
     ).fetchone()
     if row is None:
@@ -383,6 +403,68 @@ def relationships_among(
     marks = ",".join("?" * len(wanted))
     return _relationships(
         conn, scope, f"r.from_ref IN ({marks}) AND r.to_ref IN ({marks})", [*wanted, *wanted]
+    )
+
+
+# --- trail resolutions --------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Resolution:
+    """What the last live resolution of a work's trail left open."""
+
+    resolved_at: str
+    complete: bool
+    missing: list[dict[str, object]]
+    outside: list[dict[str, object]]
+
+
+def record_resolution(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    *,
+    work_id: str,
+    complete: bool,
+    missing: Sequence[Mapping[str, object]],
+    outside: Sequence[Mapping[str, object]],
+    now: str | None = None,
+) -> None:
+    _require(scope)
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO trail_resolutions (work_id, tenant_id, resolved_at, complete,"
+            " missing_json, outside_json) SELECT work_id, tenant_id, ?, ?, ?, ?"
+            " FROM work_items WHERE tenant_id = ? AND work_id = ?"
+            " ON CONFLICT (work_id) DO UPDATE SET resolved_at = excluded.resolved_at,"
+            " complete = excluded.complete, missing_json = excluded.missing_json,"
+            " outside_json = excluded.outside_json"
+            " WHERE trail_resolutions.tenant_id = excluded.tenant_id",
+            (
+                now or utc_now(),
+                int(complete),
+                _json([dict(m) for m in missing]),
+                _json([dict(o) for o in outside]),
+                scope.tenant_id,
+                work_id,
+            ),
+        )
+
+
+def last_resolution(
+    conn: sqlite3.Connection, scope: TenantScope, work_id: str
+) -> Resolution | None:
+    row = conn.execute(
+        "SELECT resolved_at, complete, missing_json, outside_json FROM trail_resolutions"
+        " WHERE tenant_id = ? AND work_id = ?",
+        (scope.tenant_id, work_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return Resolution(
+        row["resolved_at"],
+        bool(row["complete"]),
+        json.loads(row["missing_json"]),
+        json.loads(row["outside_json"]),
     )
 
 

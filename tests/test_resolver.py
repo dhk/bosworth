@@ -614,3 +614,104 @@ def test_trail_is_read_from_the_registry_shape(tmp_path):
         "artifact_id", "provider", "kind", "native_id", "url", "title", "stage",
         "current", "version", "canonical", "freshness",
     }  # fmt: skip
+
+
+# --- Copilot review of PR 25 ---------------------------------------------------------
+
+
+def linked_pr(number: int, to: int | None) -> SourceObject:
+    links = (f"https://github.com/{REPO}/pull/{to}",) if to else ()
+    return SourceObject(
+        actor_id="github", kind="pull_request", native_id=f"{REPO}#{number}", container=REPO,
+        title=f"PR number {number}", link=f"https://github.com/{REPO}/pull/{number}",
+        state={"state": "open", "merged": False, "checks": "success",
+               "review_requested": False},
+        links=links,
+    )  # fmt: skip
+
+
+def test_hop_limit_holds_across_refreshes(tmp_path):
+    """brief → #18 → #19 → #20: only #18 is inside two hops, however often it runs."""
+    w = World(
+        tmp_path,
+        world_with(brief(), comments=(findings(),)),
+        github=(linked_pr(18, 19), linked_pr(19, 20), linked_pr(20, None)),
+    )
+    work_id = w.work_for(REQ)
+    for _ in range(3):
+        w.now += timedelta(minutes=1)
+        trail = w.trail(work_id, refresh="always")
+    assert f"{REPO}#18" in by_native(trail)
+    assert not {f"{REPO}#19", f"{REPO}#20"} & set(by_native(trail))
+
+
+def test_cached_trail_keeps_the_artifact_cap(tmp_path, monkeypatch):
+    w = World(tmp_path, world_with(brief(), comments=(findings(),)), github=(pull_request(),))
+    work_id = w.work_for(REQ)
+    w.trail(work_id, refresh="always")
+    monkeypatch.setattr(resolver, "MAX_ARTIFACTS", 2)
+    trail = w.trail(work_id, refresh="never")
+    assert len(trail["artifacts"]) == 2
+    assert trail["complete"] is False
+
+
+def test_a_failed_read_stays_unknown_until_a_good_read(tmp_path):
+    w = World(tmp_path, world_with(brief(), comments=(findings(),)), github=(pull_request(),))
+    work_id = w.work_for(REQ)
+    w.trail(work_id, refresh="always")
+    w.todoist.status = 503
+    w.now += timedelta(minutes=1)
+    w.trail(work_id, refresh="always")
+    calls = len(w.todoist.requests)
+    w.now += timedelta(minutes=1)
+    trail = w.trail(work_id)
+    todoist_items = [a for a in trail["artifacts"] if a["provider"] == "todoist"]
+    assert {a["freshness"] for a in todoist_items} == {"unknown"}
+    assert len(w.todoist.requests) > calls  # if_stale retried the source
+    assert trail["complete"] is False
+    w.todoist.status = None
+    w.now += timedelta(minutes=1)
+    trail = w.trail(work_id)
+    assert {a["freshness"] for a in trail["artifacts"]} == {"fresh"}
+
+
+def test_find_work_adds_the_response_uuid_to_known_work(tmp_path):
+    todoist = world_with(brief())
+    w = World(tmp_path, todoist, github=(pull_request(),))
+    work_id = w.work_for(REQ)
+    todoist["comments"].append(findings())
+    w.now += timedelta(minutes=1)
+    w.find(REQ)
+    values = {v for _, v in repository.list_identifiers(w.conn, w.scope, work_id)}
+    assert RESP in values
+
+
+def test_first_trail_after_find_work_resolves_links(tmp_path):
+    w = World(tmp_path, world_with(brief(), comments=(findings(),)), github=(pull_request(),))
+    trail = w.trail(w.work_for(REQ))
+    assert f"{REPO}#18" in by_native(trail)
+    assert any(r["type"] == "links_to" for r in trail["relationships"])
+
+
+def test_cached_trail_keeps_what_the_last_resolution_left_open(tmp_path):
+    other = pull_request(number=3, repo="someone/else")
+    task = brief()
+    task["description"] += " Also https://github.com/someone/else/pull/3"
+    w = World(tmp_path, world_with(task, comments=(findings(),)), github=(pull_request(), other))
+    work_id = w.work_for(REQ)
+    w.trail(work_id, refresh="always")
+    w.now += timedelta(minutes=2)
+    trail = w.trail(work_id)
+    assert trail["outside_pack"] and trail["complete"] is False
+
+
+def test_deleted_findings_bring_back_the_missing_deliverable(tmp_path):
+    todoist = world_with(brief(), comments=(findings(),))
+    w = World(tmp_path, todoist, github=(pull_request(),))
+    work_id = w.work_for(REQ)
+    w.trail(work_id, refresh="always")
+    todoist["comments"].clear()
+    w.now += timedelta(minutes=1)
+    trail = w.trail(work_id, refresh="always")
+    assert "missing_deliverable" in [i["kind"] for i in trail["interventions"]]
+    assert by_native(trail)["6Jf8F0001aaaaaaa"]["stage"] == "findings"  # history kept

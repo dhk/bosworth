@@ -6,8 +6,9 @@ Rules:
 * Migration 1 holds the identity, work, source, journal and audit tables that PR 3
   needs. Migration 2 (PR 4) adds connections, sealed credentials and pack enablement.
   Migration 3 (PR 7) adds the artifact registry: versions, observations, each
-  source's last fetch outcome, relationships with their evidence, and the
-  routing-miss log. Notes arrive with the PR that uses them (design §17).
+  source's last fetch outcome, relationships with their evidence, each work's
+  last trail resolution, and the routing-miss log. Notes arrive with the PR that
+  uses them (design §17).
 * Tables are ``STRICT`` so SQLite rejects values of the wrong type instead of storing
   them silently. Every tenant-owned table carries ``tenant_id``.
 """
@@ -204,16 +205,33 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             connection_id TEXT,
             observed_at   TEXT NOT NULL,
             fetched_at    TEXT NOT NULL,
+            -- Rises with every read of the artifact, so the current state is the last
+            -- one read even when two reads share a timestamp.
+            fetch_seq     INTEGER NOT NULL,
             UNIQUE (tenant_id, source_ref_id, version_id, provenance)
         ) STRICT;
         CREATE INDEX observations_source ON observations (tenant_id, source_ref_id);
 
-        -- The last fetch outcome per source: ok, not_found or inaccessible (§13).
+        -- The last fetch outcome per source (§13). 'unavailable' is an outage: the
+        -- artifact's freshness stays unknown until a good read.
         CREATE TABLE source_status (
             source_ref_id TEXT PRIMARY KEY REFERENCES source_refs (source_ref_id),
             tenant_id     TEXT NOT NULL REFERENCES tenants (tenant_id),
-            status        TEXT NOT NULL CHECK (status IN ('ok', 'not_found', 'inaccessible')),
+            status        TEXT NOT NULL CHECK (
+                status IN ('ok', 'not_found', 'inaccessible', 'unavailable')
+            ),
             checked_at    TEXT NOT NULL
+        ) STRICT;
+
+        -- The last live resolution of a work item's trail: when it ran and what it
+        -- left open, so a cached trail never reads as more complete than it was.
+        CREATE TABLE trail_resolutions (
+            work_id      TEXT PRIMARY KEY REFERENCES work_items (work_id),
+            tenant_id    TEXT NOT NULL REFERENCES tenants (tenant_id),
+            resolved_at  TEXT NOT NULL,
+            complete     INTEGER NOT NULL CHECK (complete IN (0, 1)),
+            missing_json TEXT NOT NULL,
+            outside_json TEXT NOT NULL
         ) STRICT;
 
         CREATE TABLE relationships (

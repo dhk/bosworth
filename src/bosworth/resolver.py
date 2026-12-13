@@ -437,19 +437,28 @@ class _Builder:
             return "unknown"
         return "fresh" if self.sources.services.now() - fetched < FRESH_FOR else "stale"
 
-    def load(self, ref: SourceRef) -> Artifact:
-        """An artifact as the registry last saw it, without calling the source."""
+    def load(self, ref: SourceRef, hop: int = MAX_HOPS) -> Artifact | None:
+        """An artifact as the registry last saw it, without calling the source;
+        ``None`` once the artifact cap is reached.
+
+        ``hop`` is its distance from the work's identifiers: 1 for an artifact that
+        carries one, ``MAX_HOPS`` for one only linked to, so a reload never lets the
+        expansion go further out than the first resolution did."""
         if ref.source_ref_id in self.items:
             return self.items[ref.source_ref_id]
+        if len(self.items) >= MAX_ARTIFACTS:
+            self.full = True
+            return None
         current = artifacts.latest(self.conn, self.scope, ref.source_ref_id)
+        status = artifacts.fetch_status(self.conn, self.scope, ref.source_ref_id) or "ok"
+        freshness = self._freshness(current)
+        if status == "unavailable":
+            # The last read failed in an outage: unknown until a good read (§11.1).
+            status, freshness = "ok", "unknown"
         item = Artifact(
-            ref=ref,
-            actor_id=ref.provider,
-            status=artifacts.fetch_status(self.conn, self.scope, ref.source_ref_id) or "ok",
-            current=current,
-            freshness=self._freshness(current),
-            hop=1,
-        )
+            ref=ref, actor_id=ref.provider, status=status, current=current,
+            freshness=freshness, hop=hop,
+        )  # fmt: skip
         self.items[item.id] = item
         return item
 
@@ -522,13 +531,15 @@ class _Builder:
         return (actor.manifest.stages.get(obj.kind) if actor else None), []
 
     def failed(self, item: Artifact, reason: str) -> None:
+        now = _now_iso(self.sources.services.now())
         if reason in ("not_found", "inaccessible"):
-            artifacts.record_fetch_failure(
-                self.conn, self.scope, item.id, reason, now=_now_iso(self.sources.services.now())
-            )
+            artifacts.record_fetch_failure(self.conn, self.scope, item.id, reason, now=now)
             item.status = reason
         else:
-            item.freshness = "unknown"  # an outage: never reported as absent (§11.1)
+            # An outage: never reported as absent (§11.1), and kept until a good read so
+            # a later call does not take the last good read as fresh.
+            artifacts.record_fetch_failure(self.conn, self.scope, item.id, "unavailable", now=now)
+            item.freshness = "unknown"
 
     def contains(self, item: Artifact, value: str) -> bool:
         return value in item.identifiers or value in item.title.lower()
@@ -582,8 +593,9 @@ class _Builder:
                 self._missing_link(target, "source not connected")
                 continue
             elif known is not None:
-                linked = self.load(known)
-                self.failed(linked, result)
+                linked = self.load(known, item.hop + 1)
+                if linked is not None:
+                    self.failed(linked, result)
             else:
                 if result in ("not_found", "inaccessible"):
                     self._missing_link(target, f"linked object {result.replace('_', ' ')}")
@@ -719,8 +731,11 @@ def find_work(
                 ref = repository.get_source_ref(conn, scope, ref_id)
                 for work_id in artifacts.works_for_source(conn, scope, ref_id):
                     work = repository.get_work(conn, scope, work_id)
-                    if work is not None and ref is not None:
-                        add(work, "source_link", [_evidence(builder.load(ref), "source_link")])
+                    if work is None or ref is None:
+                        continue
+                    loaded = builder.load(ref)
+                    evidence = [_evidence(loaded, "source_link")] if loaded else []
+                    add(work, "source_link", evidence)
 
         # Live search on each identifier, routed to the actors that can search for it.
         for value in how.uuids:
@@ -750,6 +765,16 @@ def find_work(
                             source_ref_id=item.id,
                             obs_id=item.current.obs_id,
                         )
+                    # A findings header pairs this UUID with the response UUID; that
+                    # belongs to the work too, when exactly one work holds this UUID.
+                    if len(works) == 1 and item.current is not None:
+                        pairs = builder.title_identifiers(item)
+                        if any(v == value for _, v in pairs):
+                            for kind, other in pairs:
+                                if other != value:
+                                    repository.add_observed_identifier(
+                                        conn, scope, work.work_id, kind, other
+                                    )
                 add(work, "live_identifier", [_evidence(i, "request_uuid") for i in hits])
 
         # A link not attached to any work yet: read it, and show it as a hit.
@@ -905,14 +930,31 @@ def work_trail(
         return None
     with _Sources(conn, scope, services) as sources:
         builder = _Builder(sources)
+        values = {v for _, v in repository.list_identifiers(conn, scope, work_id)}
         for ref in repository.list_work_sources(conn, scope, work_id):
-            builder.load(ref)
+            item = builder.load(ref)
+            if item is not None and any(builder.contains(item, v) for v in values):
+                item.hop = 1
         known = list(builder.items.values())
+        # The trail is fresh only if it was resolved live recently, not merely if its
+        # artifacts were read recently (find_work reads them without resolving links).
+        last = artifacts.last_resolution(conn, scope, work_id)
+        resolved_at = _parse(last.resolved_at) if last else None
+        resolved = resolved_at is not None and services.now() - resolved_at < FRESH_FOR
         live = refresh == "always" or (
-            refresh == "if_stale" and (not known or any(i.freshness != "fresh" for i in known))
+            refresh == "if_stale"
+            and (not known or not resolved or any(i.freshness != "fresh" for i in known))
         )
         if live:
             _refresh(builder, work)
+        elif last is not None:
+            # Served from the registry: keep what the last resolution left open.
+            for entry in last.missing:
+                if entry not in builder.missing:
+                    builder.missing.append(entry)
+            for entry in last.outside:
+                if entry not in builder.outside:
+                    builder.outside.append(entry)
         identifiers = repository.list_identifiers(conn, scope, work_id)
         values = {v for _, v in identifiers}
 
@@ -938,7 +980,15 @@ def work_trail(
         if live:
             _duplicates(builder)
 
-        return _trail(builder, work, identifiers, stages, refresh)
+        prior = True if live else (last is not None and last.complete)
+        trail = _trail(builder, work, identifiers, stages, refresh, prior)
+        if live:
+            artifacts.record_resolution(
+                conn, scope, work_id=work_id, complete=bool(trail["complete"]),
+                missing=builder.missing, outside=builder.outside,
+                now=_now_iso(services.now()),
+            )  # fmt: skip
+        return trail
 
 
 def _refresh(builder: _Builder, work: repository.WorkItem) -> None:
@@ -1006,6 +1056,7 @@ def _trail(
     identifiers: list[tuple[str, str]],
     stages: dict[str, str | None],
     refresh: str,
+    prior_complete: bool = True,
 ) -> dict[str, object]:
     sources, conn, scope = builder.sources, builder.conn, builder.scope
     registry = sources.services.registry
@@ -1084,7 +1135,9 @@ def _trail(
                 )
 
     missing = list(builder.missing)
-    if "brief" in by_stage and "findings" not in by_stage:
+    # A deleted object keeps its stage in the trail, but does not count as present.
+    present = {stages.get(i.id) for i in items if i.status != "not_found"}
+    if "brief" in present and "findings" not in present:
         briefs = [i for i in items if stages.get(i.id) == "brief" and i.current]
         interventions.append(
             {
@@ -1133,7 +1186,8 @@ def _trail(
             )
 
     complete = (
-        bool(items)
+        prior_complete
+        and bool(items)
         and all(s == "ok" for s in source_status.values())
         and not missing
         and not builder.outside
