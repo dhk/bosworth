@@ -286,6 +286,19 @@ def test_connect_refusals(db, tenant, capsys, monkeypatch):
     assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM connections").fetchone()[0] == 0
 
 
+def test_connect_refuses_a_github_credential_of_the_wrong_shape(db, tenant, capsys, monkeypatch):
+    from tests._github import CREDENTIAL, INSTALLATION_ID
+
+    feed_stdin(monkeypatch, f"not-an-app-id\n{INSTALLATION_ID}\nkey\nkey\n")
+    code, _, err = run(db, capsys, "connect", "--tenant", tenant, "--actor", "github")
+    assert code == 1 and "credential refused: the first line must be the app ID" in err
+    assert INSTALLATION_ID not in err
+    assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM connections").fetchone()[0] == 0
+    feed_stdin(monkeypatch, CREDENTIAL + "\n")
+    code, out, _ = run(db, capsys, "connect", "--tenant", tenant, "--actor", "github")
+    assert code == 0 and out.endswith("\tconnected")
+
+
 def test_pack_commands(db, tenant, capsys):
     args = ("enable-pack", "--tenant", tenant, "--pack", "agent-coordination")
     code, out, _ = run(db, capsys, *args, "--allow", "todoist=abc123")

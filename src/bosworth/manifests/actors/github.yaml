@@ -1,5 +1,6 @@
 # GitHub actor (design §6, §12). Adapter: bosworth.adapters.github (PR 8).
-# A GitHub App installed on the allowed repositories; one-hour installation tokens.
+# A GitHub App installed on the allowed repositories; one-hour installation tokens,
+# minted read-only for the pack's repositories at the one POST endpoint below.
 schema: 1
 id: github
 name: GitHub
@@ -12,12 +13,13 @@ allowlist:
   pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$'
 credential:
   type: github_app_installation
-  scopes: [metadata:read, contents:read, issues:read, pull_requests:read, actions:read]
+  scopes: [checks:read, contents:read, issues:read, metadata:read, pull_requests:read]
+  token_url: '^https://api\.github\.com/app/installations/[0-9]{1,20}/access_tokens$'
   setup: >-
-    Create a GitHub App with read-only Metadata, Contents, Issues, Pull requests and
-    Actions permissions, install it on the allowed repositories, then on the host run:
-    bosworth admin connect --tenant TENANT --actor github (the app ID, installation ID
-    and private key are read from standard input).
+    Create a GitHub App with read-only Checks, Contents, Issues, Metadata and Pull
+    requests permissions and no webhook, install it on the allowed repositories, then
+    on the host pipe the app ID, the installation ID and the private key, in that
+    order, into: bosworth admin connect --tenant TENANT --actor github.
   reconnect: >-
     Generate a new private key for the GitHub App, run the connect command again, then
     delete the old key in the app settings.

@@ -4,7 +4,9 @@
 an adapter cannot reach a host its reviewed manifest does not list. It enforces:
 
 * https only, the manifest's hosts only, default port only, no user info in the URL;
-* GET and HEAD only (v0.1 is read only, decision D10);
+* GET and HEAD only (v0.1 is read only, decision D10), plus one POST to the token
+  endpoint the manifest names, which swaps the stored credential for a short-lived
+  token and changes nothing in the source (``exchange``);
 * no redirects followed (a 3xx is returned to the adapter as a response);
 * 10 s connect and read timeouts, a 2 MB response cap read as a stream;
 * at most 2 retries, only on 429 and 5xx, with jittered backoff that honours
@@ -18,6 +20,7 @@ the recorded requests.
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -108,6 +111,7 @@ class EgressClient:
         actor_id: str,
         hosts: frozenset[str],
         bucket: TokenBucket,
+        token_url: re.Pattern[str] | None = None,
         deadline: float,
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -116,6 +120,7 @@ class EgressClient:
     ) -> None:
         self._key = (tenant_id, actor_id)
         self._hosts = hosts
+        self._token_url = token_url
         self._bucket = bucket
         self._deadline = deadline
         self._clock = clock
@@ -165,6 +170,30 @@ class EgressClient:
         method = method.upper()
         if method not in READ_METHODS:
             raise EgressRefused("only read methods are allowed")
+        return self._send(method, url, headers=headers, params=params)
+
+    def exchange(
+        self, url: str, *, headers: Mapping[str, str] | None = None, body: bytes = b""
+    ) -> EgressResponse:
+        """POST to the manifest's token endpoint, to swap the credential for a token.
+
+        The one non-read request an actor can make, and only to the URL its manifest's
+        ``credential.token_url`` names (design §6: GitHub installation tokens, Google
+        access tokens). It changes nothing in the source.
+        """
+        if self._token_url is None or not self._token_url.fullmatch(url):
+            raise EgressRefused("only the manifest's token endpoint takes a POST")
+        return self._send("POST", url, headers=headers, params=None, body=body)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None,
+        params: Mapping[str, str] | None,
+        body: bytes | None = None,
+    ) -> EgressResponse:
         self._check_url(url)
         attempt = 0
         while True:
@@ -179,6 +208,7 @@ class EgressClient:
                     url,
                     headers=dict(headers or {}),
                     params=dict(params or {}),
+                    content=body,
                     timeout=httpx.Timeout(remaining),
                 ) as response:
                     status = response.status_code

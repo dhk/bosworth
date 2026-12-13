@@ -446,10 +446,17 @@ def _dispatch(
     if command == "connect":
         # Read everything that can fail before minting a write scope.
         registry = load_registry()
-        if registry.actor(args.actor) is None:
+        target = registry.actor(args.actor)
+        if target is None:
             raise CommandRefused(f"no actor {args.actor}", "unknown_actor")
         vault = Vault(load_key(_vault_key_path(args.vault_key)))
         secret = _read_secret()
+        # An adapter may say what is wrong with the credential's shape (never its
+        # value), so a bad paste fails here and not at the first check.
+        validate = getattr(target.adapter, "validate_credential", None)
+        problem = validate(secret) if callable(validate) else None
+        if problem:
+            raise CommandRefused(f"credential refused: {problem}", "invalid_argument")
         scope = operator_scope(
             tenant_id=args.tenant, operation=ADMIN_WRITE, audit=audit, actor=actor
         )
