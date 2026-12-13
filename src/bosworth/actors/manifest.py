@@ -105,6 +105,10 @@ class Credential:
     scopes: tuple[str, ...]
     setup: str
     reconnect: str
+    # The one URL the adapter may POST to, to exchange its stored credential for a
+    # short-lived token (a GitHub installation token, a Google access token). Every
+    # other request is a read. None: the stored credential is used as it is.
+    token_url: re.Pattern[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +145,16 @@ class ActorManifest:
     links_out: dict[str, tuple[str, ...]]
     interventions: tuple[InterventionRule, ...]
     capabilities: tuple[Capability, ...]
+
+
+def _token_url(c: _Check, value: Any) -> re.Pattern[str] | None:
+    """The token endpoint pattern: an anchored https URL, matched whole."""
+    if value is None:
+        return None
+    pattern = c.regex(value, "credential.token_url")
+    if not (isinstance(value, str) and value.startswith("^https://") and value.endswith("$")):
+        c.add("credential.token_url must be an anchored pattern for an https URL (^https://…$)")
+    return pattern
 
 
 class _Check:
@@ -274,7 +288,10 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
     )
 
     cr = c.mapping(
-        top.get("credential"), "credential", {"type", "scopes", "setup", "reconnect"}, set()
+        top.get("credential"),
+        "credential",
+        {"type", "scopes", "setup", "reconnect"},
+        {"token_url"},
     )
     scopes = cr.get("scopes")
     if not isinstance(scopes, list) or not all(
@@ -287,6 +304,7 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
         tuple(scopes),
         c.text(cr.get("setup"), "credential.setup", 1000),
         c.text(cr.get("reconnect"), "credential.reconnect", 1000),
+        _token_url(c, cr.get("token_url")),
     )
 
     objects: dict[str, tuple[str, ...]] = {}

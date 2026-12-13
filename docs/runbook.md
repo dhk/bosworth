@@ -302,6 +302,23 @@ To make the allowlist exactly the values given, for example to remove a project,
 `--replace` and repeat every value to keep. It prints each value it removed. Before
 this change, `enable-pack` always replaced the allowlist.
 
+### GitHub (from PR 8)
+
+Make the GitHub App first: issue [#26](https://github.com/dhk/bosworth/issues/26) has the steps. You need the app ID, the installation ID, and the private key copied to lobster as `/tmp/gh-app.pem` (mode 600). The IDs are not secret; the key is, so it goes in on standard input and never in a command argument.
+
+```sh
+APP_ID=1234567          # from the app's settings page
+INSTALL_ID=76543210     # the number at the end of the installation's settings URL
+{ echo "$APP_ID"; echo "$INSTALL_ID"; cat /tmp/gh-app.pem; } \
+  | $A connect --tenant "$TENANT" --actor github
+shred -u /tmp/gh-app.pem
+$A enable-pack --tenant "$TENANT" --pack agent-coordination \
+  --allow github=dhk/bosworth --allow github=dhk/computational-experiments
+$A list-connections --tenant "$TENANT"
+```
+
+`connect` prints `cn_…<TAB>connected`, or `credential refused: …` naming the wrong part. Then ask Bosworth for `get_connection_status`: GitHub should show `ok` with your login as the account. `unauthorized` means the key, the app ID or the installation ID does not match, or the installation is suspended.
+
 ## Funnel on its own port
 
 If port 443 cannot be shared, publish Bosworth alone on 8443 or 10000, at the root:

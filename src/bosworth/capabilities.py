@@ -161,6 +161,7 @@ def adapter_context(
         actor_id=actor.id,
         hosts=actor.manifest.egress_hosts,
         bucket=services.bucket,
+        token_url=actor.manifest.credential.token_url,
         deadline=deadline,
         transport=services.transport,
         clock=services.monotonic,
