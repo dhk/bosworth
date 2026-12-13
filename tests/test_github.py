@@ -450,6 +450,59 @@ def test_a_search_that_read_nothing_fails_rather_than_answering_in_part():
         ADAPTER.search(context(fake), REQUEST_UUID)
 
 
+def test_a_hit_github_refuses_to_read_fails_the_search_rather_than_vanishing():
+    # Copilot on PR 31: a 403 on a hit's checks must not read as a complete, empty search.
+    fake = FakeGitHub()
+    fake.world["refuse"] = {"/check-runs": 403}
+    with pytest.raises(SourceError) as caught:
+        ADAPTER.search(context(fake), REQUEST_UUID)
+    assert caught.value.reason == "unauthorized"
+
+
+def test_a_hit_gone_by_the_time_it_is_read_is_dropped():
+    fake = FakeGitHub()
+    fake.world["refuse"] = {"/pulls/18": 404}
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert found.objects == ()
+    assert found.partial is False
+
+
+def test_a_hit_that_reads_badly_after_others_were_found_makes_the_search_partial():
+    fake = FakeGitHub()
+    fake.world["issues"][(IN, 27)] = fake.world["issues"][(IN, 26)] | {
+        "number": 27,
+        "title": f"Also {REQUEST_UUID}",
+    }
+    fake.world["pulls"][(IN, 18)]["head"]["sha"] = "not a sha"
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert [o.native_id for o in found.objects] == [f"{IN}#27"]
+    assert found.partial is True
+
+
+def test_searches_share_a_budget_below_githubs_thirty_a_minute(monkeypatch):
+    # Copilot on PR 31: the general egress bucket allows 5 a second; search allows 30 a minute.
+    assert github.SEARCH_PER_MINUTE < 30
+    clock = [1000.0]
+    monkeypatch.setattr(
+        github,
+        "_SEARCH",
+        github.TokenBucket(
+            rate=github.SEARCH_PER_MINUTE / 60, burst=github.SEARCH_BURST, clock=lambda: clock[0]
+        ),
+    )
+    fake = FakeGitHub()
+    for _ in range(github.SEARCH_BURST):
+        ADAPTER.search(context(fake), "nothing matches this")  # a fresh client each time
+    searches = fake.paths().count("/search/issues")
+    with pytest.raises(EgressFailed) as caught:
+        ADAPTER.search(context(fake), "nothing matches this")
+    assert caught.value.reason == "rate_limited"
+    assert fake.paths().count("/search/issues") == searches  # nothing sent
+    clock[0] += 60 / github.SEARCH_PER_MINUTE
+    ADAPTER.search(context(fake), "nothing matches this")
+    assert fake.paths().count("/search/issues") == searches + 1
+
+
 # --- egress ------------------------------------------------------------------------
 
 

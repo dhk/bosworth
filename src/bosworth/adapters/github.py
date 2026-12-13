@@ -59,7 +59,7 @@ from bosworth.actors.contract import (
     SourceError,
     SourceObject,
 )
-from bosworth.actors.egress import EgressFailed, EgressResponse
+from bosworth.actors.egress import EgressFailed, EgressResponse, TokenBucket
 from bosworth.adapters._text import identifiers_in, links_in
 from bosworth.vault import Secret
 
@@ -102,6 +102,10 @@ PAGE = 100  # GitHub's largest page; one page of comments and check runs is read
 JWT_LIFETIME = 540  # seconds; GitHub allows at most ten minutes
 REFRESH_MARGIN = 300  # mint a new token when the cached one has less than this left
 MAX_CACHED = 64
+# GitHub allows an installation 30 searches a minute, apart from its other REST reads, so
+# searches draw on a budget of their own, shared by every request for one connection.
+SEARCH_PER_MINUTE = 24
+SEARCH_BURST = 6
 
 
 class CredentialProblem(ValueError):
@@ -160,11 +164,15 @@ class _Token:
 _TOKENS: dict[tuple[object, ...], _Token] = {}
 _LOCK = threading.Lock()
 _now = time.time  # replaced in tests
+_SEARCH = TokenBucket(rate=SEARCH_PER_MINUTE / 60, burst=SEARCH_BURST)
 
 
 def clear_tokens() -> None:
+    """Forget cached tokens and the search budget (tests, and a process that reconnects)."""
+    global _SEARCH
     with _LOCK:
         _TOKENS.clear()
+        _SEARCH = TokenBucket(rate=SEARCH_PER_MINUTE / 60, burst=SEARCH_BURST)
 
 
 def _text(value: object) -> str:
@@ -382,6 +390,8 @@ class GitHubAdapter:
                 if o.lower() == token.owner
             }
             query = f'"{needle}" ' + " ".join(f"repo:{r}" for r in repos.values())
+            if not _SEARCH.take((ctx.tenant_id, ctx.connection_id)):
+                raise EgressFailed("rate_limited")
             body = self._get(
                 ctx, "/search/issues", {"q": query, "per_page": str(max(1, min(limit, PAGE)))}
             )
@@ -392,7 +402,13 @@ class GitHubAdapter:
                 isinstance(body.get("total_count"), int) and body["total_count"] > len(items)
             )
             for raw in items:
-                hit = self._hit(ctx, raw, repos)
+                try:
+                    hit = self._hit(ctx, raw, repos)
+                except SourceError as exc:
+                    if exc.reason == "unauthorized":
+                        raise  # the connection needs attention, not a partial answer
+                    partial = True  # a hit that read badly: the answer is incomplete
+                    continue
                 if hit is not None:
                     found.append(hit)
                     if len(found) >= limit:
@@ -418,8 +434,10 @@ class GitHubAdapter:
             if "pull_request" in raw:
                 return self._pull(ctx, repo, str(number))
             return self._issue(ctx, repo, raw)
-        except SourceError:
-            return None
+        except SourceError as exc:
+            if exc.reason == "not_found":
+                return None  # gone since the search ran
+            raise
 
     def fetch(
         self, ctx: AdapterContext, kind: str, native_id: str, *, link: str | None = None

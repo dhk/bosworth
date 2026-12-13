@@ -218,6 +218,9 @@ class FakeGitHub:
         repos = self._token_repos(request)
         if repos is None:
             return httpx.Response(401, json={"message": "Bad credentials"})
+        for suffix, status in self.world.get("refuse", {}).items():
+            if path.endswith(suffix):  # e.g. a permission the installation lost
+                return httpx.Response(status, json={"message": "Refused"})
         if parts == ["search", "issues"]:
             return self._search(request, repos)
         if len(parts) < 5 or parts[0] != "repos":
