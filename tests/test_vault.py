@@ -70,6 +70,72 @@ def test_key_file_readable_by_others_is_refused(tmp_path):
         load_key(path)
 
 
+def _acl(*entries: tuple[int, int, int]) -> bytes:
+    """A Linux ``system.posix_acl_access`` value: version 2, then (tag, perm, id)."""
+    import struct
+
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+
+
+_NO_ID = 0xFFFFFFFF
+
+
+def _systemd_credential_acl(uid: int, *, group_perm: int = 0, extra=()) -> bytes:
+    # What systemd's exec-credential.c leaves on a credential for a non-root User=:
+    # owner root r--, a named-user entry granting read to the service user, the mask
+    # (r--, which stat() reports in the group bits), group and other nothing.
+    return _acl(
+        (0x01, 4, _NO_ID),  # USER_OBJ r--
+        (0x02, 4, uid),  # USER service user r--
+        (0x04, group_perm, _NO_ID),  # GROUP_OBJ
+        *extra,
+        (0x10, 4, _NO_ID),  # MASK r--
+        (0x20, 0, _NO_ID),  # OTHER ---
+    )
+
+
+def _fake_xattr(monkeypatch, path, value):
+    real = os.getxattr
+
+    def getxattr(target, name, *args, **kwargs):
+        if str(target) == str(path) and name == "system.posix_acl_access":
+            if value is None:
+                raise OSError(61, "No data available")
+            return value
+        return real(target, name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "getxattr", getxattr)
+
+
+def test_systemd_credential_with_a_user_acl_is_accepted(tmp_path, monkeypatch):
+    # On lobster, systemd grants the service user read access with an ACL, so stat()
+    # shows r--r----- (the mask) and the plain mode check refused a private key.
+    path = write_vault_key(tmp_path / "key")
+    os.chmod(path, 0o440)
+    _fake_xattr(monkeypatch, path, _systemd_credential_acl(os.geteuid()))
+    assert len(load_key(path)) == 32
+
+
+@pytest.mark.parametrize(
+    "acl",
+    [
+        pytest.param(lambda uid: _systemd_credential_acl(uid, group_perm=4), id="owning group"),
+        pytest.param(
+            lambda uid: _systemd_credential_acl(uid, extra=[(0x08, 4, 1234)]), id="named group"
+        ),
+        pytest.param(lambda uid: _systemd_credential_acl(uid + 1), id="another user"),
+        pytest.param(lambda uid: None, id="no acl"),
+        pytest.param(lambda uid: b"junk", id="unreadable acl"),
+    ],
+)
+def test_group_bits_without_a_private_acl_are_refused(tmp_path, monkeypatch, acl):
+    path = write_vault_key(tmp_path / "key")
+    os.chmod(path, 0o440)
+    _fake_xattr(monkeypatch, path, acl(os.geteuid()))
+    with pytest.raises(VaultError, match="group or others"):
+        load_key(path)
+
+
 @pytest.mark.parametrize("content", [b"short", b"x" * 33, b"not base64 at all!!"])
 def test_key_file_of_the_wrong_size_is_refused(tmp_path, content):
     path = tmp_path / "key"

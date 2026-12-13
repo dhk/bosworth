@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from tests.conftest import GOOD_PRODUCTION_ENV
+from tests.conftest import GOOD_PRODUCTION_ENV, write_vault_key
 
 
 def run_cli(env_overrides: dict[str, str | None], *args: str) -> subprocess.CompletedProcess:
@@ -62,7 +62,18 @@ def test_production_with_env_unset_refuses_test_verifier():
     assert result.returncode == 2
 
 
-def test_good_production_config_passes_check():
-    result = run_cli({}, "check-config")
+def test_good_production_config_passes_check(tmp_path):
+    key = write_vault_key(tmp_path / "key")
+    result = run_cli({"BOSWORTH_VAULT_KEY_FILE": key}, "check-config")
     assert result.returncode == 0, result.stderr
     assert "configuration ok (production)" in result.stdout
+
+
+def test_check_config_refuses_a_vault_key_serve_would_refuse(tmp_path):
+    # On lobster, check-config (ExecStartPre) passed and serve then refused the key on
+    # every start. The two must agree, so the unit fails at the step that names it.
+    key = write_vault_key(tmp_path / "key")
+    os.chmod(key, 0o644)
+    result = run_cli({"BOSWORTH_VAULT_KEY_FILE": key}, "check-config")
+    assert result.returncode == 2
+    assert "vault key file must not be readable by group or others" in result.stderr

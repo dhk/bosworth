@@ -12,6 +12,7 @@ import sys
 
 from bosworth import __version__, admin
 from bosworth.config import ConfigError, Settings, load_settings
+from bosworth.vault import VaultError, load_key
 
 EXIT_CONFIG_ERROR = 2
 
@@ -45,6 +46,13 @@ def main(argv: list[str] | None = None) -> int:
     settings = _load_or_exit()
 
     if args.command == "check-config":
+        # Read the vault key here too, so the unit's ExecStartPre refuses what serve
+        # would refuse (it opens no database: check-config must not create one).
+        if settings.vault_key_file:
+            try:
+                load_key(settings.vault_key_file)
+            except VaultError as exc:
+                raise _refuse(ConfigError([str(exc)])) from None
         print(f"bosworth: configuration ok ({settings.environment.value})")
         return 0
 
