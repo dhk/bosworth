@@ -52,7 +52,7 @@ ACTOR_ID = "todoist"
 # Todoist IDs in API v1 are short alphanumeric strings (the manifest's allowlist
 # pattern). Anything else never reaches a URL.
 _ID = re.compile(r"^[A-Za-z0-9]{1,40}$")
-_APP_PATH = re.compile(r"^/app/(?:task|project)/(?:[a-z0-9-]*-)?([A-Za-z0-9]{1,40})$")
+_APP_PATH = re.compile(r"^/app/(?:task|project)/(?:[a-z0-9_-]*-)?([A-Za-z0-9]{1,40})$")
 
 # The only paths this adapter may request, relative to API. Write endpoints (POST
 # /tasks, /tasks/{id}/close, DELETE, /sync and so on) are absent by design.
@@ -68,6 +68,11 @@ READ_ENDPOINTS: tuple[re.Pattern[str], ...] = (
 PAGE_SIZE = 200  # Todoist's maximum page size
 MAX_PAGES = 10  # per listing: up to 2,000 tasks or comments
 MAX_QUERY = 200
+
+
+class _PageLimit(Exception):
+    """A listing still had more pages after MAX_PAGES: what was read is incomplete."""
+
 
 _UUID = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
@@ -173,6 +178,7 @@ class TodoistAdapter:
             cursor = body.get("next_cursor")
             if not isinstance(cursor, str) or not cursor:
                 return
+        raise _PageLimit
 
     # -- operations ------------------------------------------------------------
 
@@ -202,12 +208,17 @@ class TodoistAdapter:
                             found.append(task)
                             if len(found) >= limit:
                                 return SearchResult(tuple(found), partial=True)
-                        for comment in self._comments(ctx, task.native_id, project_id):
+                        for comment in self._comments(ctx, project_id, task_id=task.native_id):
                             if needle in comment.text.lower():
                                 found.append(comment)
                                 if len(found) >= limit:
                                     return SearchResult(tuple(found), partial=True)
-        except EgressFailed:
+                for comment in self._comments(ctx, project_id):  # project-level comments
+                    if needle in comment.text.lower():
+                        found.append(comment)
+                        if len(found) >= limit:
+                            return SearchResult(tuple(found), partial=True)
+        except (EgressFailed, _PageLimit):
             return SearchResult(tuple(found), partial=True)
         return SearchResult(tuple(found))
 
@@ -228,21 +239,35 @@ class TodoistAdapter:
             if task is None or task.native_id != native_id:
                 raise SourceError("unexpected")
             ctx.require_in_pack(task.container, link=link or task.link)
-            count = sum(1 for _ in self._comments(ctx, native_id, task.container))
+            count: int | None
+            try:
+                count = sum(1 for _ in self._comments(ctx, task.container, task_id=native_id))
+            except _PageLimit:
+                count = None  # more comments than we read: unknown, not a wrong number
             return replace(task, state=dict(task.state, comment_count=count))
         if kind == "comment":
             raw = self._get(ctx, f"/comments/{native_id}")
             if not isinstance(raw, dict):
                 raise SourceError("unexpected")
-            project_id = raw.get("project_id")
+            claimed = raw.get("project_id")
             task_id = raw.get("item_id") or raw.get("task_id")
-            if not isinstance(project_id, str) and isinstance(task_id, str):
-                parent = self._get(ctx, f"/tasks/{_check_id(task_id)}")
-                project_id = parent.get("project_id") if isinstance(parent, dict) else None
-            if not isinstance(project_id, str):
+            if isinstance(task_id, str):
+                # A task comment belongs to its task's project, whatever the row claims.
+                parent = self._task(
+                    self._get(ctx, f"/tasks/{_check_id(task_id)}"), comment_count=None
+                )
+                if parent is None or parent.native_id != task_id:
+                    raise SourceError("unexpected")
+                project_id = parent.container
+                ctx.require_in_pack(project_id, link=link or parent.link)
+                if claimed and claimed != project_id:
+                    raise SourceError("unexpected")
+            elif isinstance(claimed, str):
+                project_id = _check_id(claimed)
+                ctx.require_in_pack(project_id, link=link)
+            else:
                 raise SourceError("unexpected")
-            ctx.require_in_pack(project_id, link=link)
-            comment = self._comment(raw, project_id)
+            comment = self._comment(raw, project_id, task_id=task_id)
             if comment is None or comment.native_id != native_id:
                 raise SourceError("unexpected")
             return comment
@@ -251,11 +276,13 @@ class TodoistAdapter:
     # -- reading objects -------------------------------------------------------
 
     def _comments(
-        self, ctx: AdapterContext, task_id: str, project_id: str
+        self, ctx: AdapterContext, project_id: str, *, task_id: str | None = None
     ) -> Iterator[SourceObject]:
-        for page in self._pages(ctx, "/comments", {"task_id": task_id}):
+        """Comments on one task, or (no ``task_id``) on the project itself."""
+        params = {"task_id": task_id} if task_id else {"project_id": project_id}
+        for page in self._pages(ctx, "/comments", params):
             for raw in page:
-                comment = self._comment(raw, project_id)
+                comment = self._comment(raw, project_id, task_id=task_id)
                 if comment is not None:
                     yield comment
 
@@ -310,19 +337,28 @@ class TodoistAdapter:
             text=description,
         )
 
-    def _comment(self, raw: object, project_id: str) -> SourceObject | None:
+    def _comment(self, raw: object, project_id: str, *, task_id: str | None) -> SourceObject | None:
+        """Build a comment, or drop a row that belongs to another task or project.
+
+        ``task_id`` is the task the comment must sit on; ``None`` means a project
+        comment, which must name ``project_id`` and no task.
+        """
         if not isinstance(raw, dict):
             return None
         comment_id = raw.get("id")
         if not (isinstance(comment_id, str) and _ID.match(comment_id)):
             return None
+        row_task = raw.get("item_id") or raw.get("task_id")
+        row_project = raw.get("project_id")
+        if task_id is not None:
+            if row_task != task_id or row_project not in (None, project_id):
+                return None
+        elif row_task or row_project != project_id:
+            return None
         content = _text(raw.get("content"))
-        task_id = raw.get("item_id") or raw.get("task_id")
-        # Todoist has no web link to a comment itself; link to the task it sits on.
-        if isinstance(task_id, str) and _ID.match(task_id):
-            link = f"{APP}/task/{task_id}"
-        else:
-            link = f"{APP}/project/{project_id}"
+        # Todoist has no web link to a comment itself; link to what it sits on.
+        on = f"task/{task_id}" if task_id is not None else f"project/{project_id}"
+        link = f"{APP}/{on}"
         return SourceObject(
             actor_id=ACTOR_ID,
             kind="comment",

@@ -388,7 +388,7 @@ def test_add_member_refuses_an_issuer_other_than_the_configured_one(db, capsys, 
 def test_revoke_member_still_removes_a_placeholder_row(db, capsys):
     """The first deploy stored ``user_...``; revoke must still be able to remove it."""
     _, tenant, _ = run(db, capsys, "add-tenant", "--name", "pilot")
-    code, _, _ = run(
+    code, _, err = run(
         db,
         capsys,
         "revoke-member",
@@ -399,5 +399,6 @@ def test_revoke_member_still_removes_a_placeholder_row(db, capsys):
         "--subject",
         "user_...",
     )
-    assert code != 0  # nothing to revoke, but not refused as a placeholder
-    assert "placeholder" not in capsys.readouterr().err
+    # nothing to revoke here, but the value reached the lookup instead of being refused
+    assert code != 0
+    assert err == "bosworth admin: no active membership for that principal"

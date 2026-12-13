@@ -52,14 +52,15 @@ def _task(task_id: str, project_id: str, content: str, description: str = "", **
     }
 
 
-def _comment(comment_id: str, task_id: str, content: str):
+def _comment(comment_id: str, task_id: str | None, content: str, project_id: str | None = None):
+    """A task comment (``task_id``) or, with ``task_id=None``, a project comment."""
     return {
         "id": comment_id,
         "content": content,
         "posted_uid": "u1",
         "posted_at": "2026-12-02T09:30:00.000000Z",
         "item_id": task_id,
-        "project_id": None,
+        "project_id": project_id,
         "file_attachment": None,
     }
 
@@ -122,7 +123,14 @@ class FakeTodoist:
         if parts[0] == "tasks" and len(parts) == 2:
             return self._one(next((t for t in self.world["tasks"] if t["id"] == parts[1]), None))
         if parts == ["comments"]:
-            rows = [c for c in self.world["comments"] if c["item_id"] == query.get("task_id")]
+            if "task_id" in query:
+                rows = [c for c in self.world["comments"] if c["item_id"] == query["task_id"]]
+            else:
+                rows = [
+                    c
+                    for c in self.world["comments"]
+                    if c["item_id"] is None and c["project_id"] == query.get("project_id")
+                ]
             return self._page(rows, query)
         if parts[0] == "comments" and len(parts) == 2:
             found = next((c for c in self.world["comments"] if c["id"] == parts[1]), None)

@@ -20,6 +20,7 @@ from tests._todoist import (
     RESPONSE_UUID,
     TOKEN,
     FakeTodoist,
+    _comment,
     _task,
     context,
 )
@@ -341,3 +342,94 @@ def test_native_id_from_path(path, expected):
 def test_links_drop_trailing_punctuation_and_duplicates():
     text = "See https://a.example/x. Again (https://a.example/x), and https://b.example/y!"
     assert todoist.links_in(text) == ("https://a.example/x", "https://b.example/y")
+
+
+# --- review round: Copilot findings on PR 23 --------------------------------------
+
+
+def test_search_finds_project_comments_in_the_pack_only():
+    fake = FakeTodoist()
+    fake.world["comments"] += [
+        _comment("6Jf8C0003aaaaaaa", None, f"Project note {RESPONSE_UUID}", project_id=IN),
+        _comment("6Jf8C0004aaaaaaa", None, f"Private note {RESPONSE_UUID}", project_id=OUT),
+    ]
+    result = ADAPTER.search(context(fake), RESPONSE_UUID)
+    ids = {o.native_id for o in result.objects}
+    assert "6Jf8C0003aaaaaaa" in ids and "6Jf8C0004aaaaaaa" not in ids
+    note = next(o for o in result.objects if o.native_id == "6Jf8C0003aaaaaaa")
+    assert note.container == IN and note.link.endswith(f"/project/{IN}")
+    assert {r.url.params.get("project_id") for r in fake.requests} <= {IN, None}
+    fetched = ADAPTER.fetch(context(fake), "comment", "6Jf8C0003aaaaaaa")
+    assert fetched.container == IN
+
+
+def _leak(fake: FakeTodoist, path_end: str, row: dict) -> None:
+    """Make every listing ending in ``path_end`` also return ``row``."""
+    original = fake.handler
+
+    def leaky(request):
+        response = original(request)
+        if request.url.path.endswith(path_end) and response.status_code == 200:
+            body = response.json()
+            if isinstance(body.get("results"), list):
+                body["results"].append(row)
+                return type(response)(200, json=body)
+        return response
+
+    fake.handler = leaky  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _comment("6Jf8C0009aaaaaaa", "6Jf8T0003aaaaaaa", f"Other task {REQUEST_UUID}"),
+        _comment("6Jf8C0009aaaaaaa", None, f"Other project {REQUEST_UUID}", project_id=OUT),
+        _comment("6Jf8C0009aaaaaaa", "6Jf8T0002aaaaaaa", f"Claims {REQUEST_UUID}", OUT),
+    ],
+)
+def test_search_drops_comment_rows_from_another_task_or_project(row):
+    fake = FakeTodoist()
+    _leak(fake, "/comments", row)
+    ids = {o.native_id for o in ADAPTER.search(context(fake), REQUEST_UUID).objects}
+    assert "6Jf8C0009aaaaaaa" not in ids
+
+
+def test_fetch_comment_trusts_its_task_over_its_own_project_claim():
+    fake = FakeTodoist()
+    # claims the pack's project but sits on a task outside it
+    fake.world["comments"].append(
+        _comment("6Jf8C0008aaaaaaa", "6Jf8T0003aaaaaaa", "sneaky", project_id=IN)
+    )
+    with pytest.raises((OutsidePack, SourceError)):
+        ADAPTER.fetch(context(fake), "comment", "6Jf8C0008aaaaaaa")
+
+
+def test_search_hitting_the_page_limit_is_partial(monkeypatch):
+    monkeypatch.setattr(todoist, "MAX_PAGES", 1)
+    fake = FakeTodoist(page_size=1)  # two tasks in the pack's project: a second page exists
+    result = ADAPTER.search(context(fake), "zzz-no-match")
+    assert result.objects == () and result.partial
+
+
+def test_fetch_task_with_too_many_comments_gives_no_count(monkeypatch):
+    monkeypatch.setattr(todoist, "MAX_PAGES", 1)
+    fake = FakeTodoist(page_size=1)
+    fake.world["comments"] += [
+        _comment("6Jf8C0005aaaaaaa", "6Jf8T0001aaaaaaa", "one"),
+        _comment("6Jf8C0006aaaaaaa", "6Jf8T0001aaaaaaa", "two"),
+    ]
+    task = ADAPTER.fetch(context(fake), "task", "6Jf8T0001aaaaaaa")
+    assert task.state["comment_count"] is None  # unknown, not a wrong exact number
+
+
+@pytest.mark.parametrize(
+    ("kind", "make"),
+    [("task", todoist.task_link), ("project", todoist.project_link)],
+)
+def test_generated_links_round_trip_with_underscores(kind, make):
+    link = make("6Jf8T0001aaaaaaa", "snake_case title")
+    assert "snake_case-title-6Jf8T0001aaaaaaa" in link
+    path = link.removeprefix("https://app.todoist.com")
+    assert todoist.native_id_from_path(path) == "6Jf8T0001aaaaaaa"
+    recognised = [rule for rule in MANIFEST.links if rule.object == kind and rule.path.match(path)]
+    assert recognised, f"manifest does not recognise {path}"

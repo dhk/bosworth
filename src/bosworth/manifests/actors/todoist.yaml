@@ -22,8 +22,8 @@ credential:
     connect command again; the old token stops working when you issue the new one.
 recognises:
   links:
-    - {host: app.todoist.com, path: '^/app/task/(?:[a-z0-9-]*-)?[A-Za-z0-9]{1,40}$', object: task}
-    - {host: app.todoist.com, path: '^/app/project/(?:[a-z0-9-]*-)?[A-Za-z0-9]{1,40}$', object: project}
+    - {host: app.todoist.com, path: '^/app/task/(?:[a-z0-9_-]*-)?[A-Za-z0-9]{1,40}$', object: task}
+    - {host: app.todoist.com, path: '^/app/project/(?:[a-z0-9_-]*-)?[A-Za-z0-9]{1,40}$', object: project}
 objects:
   project: {states: [name, archived]}
   task: {states: [completed, due, responsible_uid, section_id, comment_count]}
