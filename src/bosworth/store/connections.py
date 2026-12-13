@@ -401,20 +401,35 @@ def record_check(
 # --- packs -------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class PackChange:
+    """What ``enable_pack`` stored: the whole allowlist, and how it differs from before."""
+
+    allowlist: dict[str, tuple[str, ...]]
+    added: dict[str, tuple[str, ...]]
+    dropped: dict[str, tuple[str, ...]]
+
+
 def enable_pack(
     conn: sqlite3.Connection,
     scope: TenantScope,
     registry: Registry,
     pack: WorkPack,
     allow: Mapping[str, Iterable[str]],
-) -> dict[str, tuple[str, ...]]:
-    """Enable ``pack`` for the tenant with these allowlist values, replacing any before.
+    *,
+    replace: bool = False,
+) -> PackChange:
+    """Enable ``pack`` for the tenant and add these values to its stored allowlist.
 
-    Each value must match its actor's ``allowlist.pattern``; every actor named must be
-    in the pack. An actor in the pack with no values stays enabled but can read nothing.
+    By default the values join what is already stored, so allowing a new actor never
+    drops an earlier one. With ``replace=True`` the allowlist becomes exactly these
+    values. Each value must match its actor's ``allowlist.pattern``; every actor named
+    must be in the pack. A stored value that no longer fits (its actor left the pack, or
+    the manifest's pattern changed) is dropped and reported. An actor in the pack with
+    no values stays enabled but can read nothing.
     """
     _require(scope, WRITE_OPERATIONS)
-    cleaned: dict[str, tuple[str, ...]] = {}
+    requested: dict[str, tuple[str, ...]] = {}
     for actor_id, values in allow.items():
         if actor_id not in pack.actors:
             raise ValueError(f"actor {actor_id} is not in pack {pack.id}")
@@ -422,17 +437,40 @@ def enable_pack(
         if actor is None:
             raise ValueError(f"actor {actor_id} has no manifest")
         unique = tuple(dict.fromkeys(values))
-        if len(unique) > MAX_ALLOWLIST_VALUES:
-            raise ValueError(f"too many allowlist values for {actor_id}")
         for value in unique:
             if not actor.manifest.allowlist.accepts(value):
                 raise ValueError(
                     f"{actor_id} allowlist value does not match the manifest's "
                     f"{actor.manifest.allowlist.kind} pattern"
                 )
-        cleaned[actor_id] = unique
+        requested[actor_id] = unique
     with transaction(conn):
         before = _pack_allowlist(conn, scope, pack.id)
+        merged: dict[str, list[str]] = {}
+        if not replace:
+            for actor_id, values in (before or {}).items():
+                actor = registry.actor(actor_id) if actor_id in pack.actors else None
+                kept = [v for v in values if actor and actor.manifest.allowlist.accepts(v)]
+                if kept:
+                    merged[actor_id] = kept
+        for actor_id, values in requested.items():
+            current = merged.setdefault(actor_id, [])
+            current.extend(v for v in values if v not in current)
+        for actor_id, values in merged.items():
+            if len(values) > MAX_ALLOWLIST_VALUES:
+                raise ValueError(f"too many allowlist values for {actor_id}")
+        after = {k: tuple(v) for k, v in merged.items() if v}
+        old = before or {}
+        added = {
+            k: new
+            for k, v in after.items()
+            if (new := tuple(x for x in v if x not in old.get(k, ())))
+        }
+        dropped = {
+            k: gone
+            for k, v in sorted(old.items())
+            if (gone := tuple(x for x in v if x not in after.get(k, ())))
+        }
         conn.execute(
             "DELETE FROM pack_enablements WHERE tenant_id = ? AND pack_id = ?",
             (scope.tenant_id, pack.id),
@@ -446,12 +484,12 @@ def enable_pack(
             "INSERT INTO pack_allowlist (tenant_id, pack_id, actor_id, value) VALUES (?, ?, ?, ?)",
             [
                 (scope.tenant_id, pack.id, actor_id, value)
-                for actor_id, values in cleaned.items()
+                for actor_id, values in after.items()
                 for value in values
             ],
         )
-        _journal_pack(conn, scope, pack.id, "enabled", before, cleaned)
-    return cleaned
+        _journal_pack(conn, scope, pack.id, "enabled", before, after)
+    return PackChange(allowlist=after, added=added, dropped=dropped)
 
 
 def disable_pack(conn: sqlite3.Connection, scope: TenantScope, pack_id: str) -> bool:

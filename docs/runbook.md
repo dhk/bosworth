@@ -289,6 +289,19 @@ becomes the Todoist user ID. That is the "owner" in the Todoist manifest's
 `disconnect` deletes it. Both are written up with each source's adapter. Rotating the
 vault key itself (re-sealing every credential) is not built yet.
 
+`enable-pack` adds the `--allow` values you give to the pack's stored allowlist, so
+allowing a new source only needs that source's values:
+
+```sh
+$A enable-pack --tenant "$TENANT" --pack agent-coordination \
+  --allow github=OWNER/REPO --allow github=OWNER/OTHER_REPO
+$A list-packs --tenant "$TENANT"          # the earlier todoist= value is still there
+```
+
+To make the allowlist exactly the values given, for example to remove a project, add
+`--replace` and repeat every value to keep. It prints each value it removed. Before
+this change, `enable-pack` always replaced the allowlist.
+
 ## Funnel on its own port
 
 If port 443 cannot be shared, publish Bosworth alone on 8443 or 10000, at the root:
