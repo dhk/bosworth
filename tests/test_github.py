@@ -17,7 +17,7 @@ import pytest
 
 import bosworth.adapters.github as github
 from bosworth.actors.contract import OutsidePack, SearchResult, SourceError
-from bosworth.actors.egress import EgressFailed, EgressRefused
+from bosworth.actors.egress import EgressFailed, EgressRefused, TokenBucket
 from bosworth.actors.registry import load_registry
 from bosworth.vault import Secret, scrub
 from tests._github import (
@@ -477,6 +477,19 @@ def test_a_hit_that_reads_badly_after_others_were_found_makes_the_search_partial
     found = ADAPTER.search(context(fake), REQUEST_UUID)
     assert [o.native_id for o in found.objects] == [f"{IN}#27"]
     assert found.partial is True
+
+
+def test_a_search_the_rate_limiter_cut_short_says_so():
+    fake = FakeGitHub()
+    fake.world["issues"][(IN, 27)] = fake.world["issues"][(IN, 26)] | {
+        "number": 27,
+        "title": f"Also {REQUEST_UUID}",
+    }
+    ctx = context(fake)
+    ctx.http._bucket = TokenBucket(rate=0.0001, burst=6)  # enough to read the first hit only
+    found = ADAPTER.search(ctx, REQUEST_UUID)
+    assert [o.native_id for o in found.objects] == [f"{IN}#18"]
+    assert found.partial is True and found.stopped_by == "rate_limited"
 
 
 def test_searches_share_a_budget_below_githubs_thirty_a_minute(monkeypatch):

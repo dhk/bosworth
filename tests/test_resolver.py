@@ -225,6 +225,27 @@ def by_native(trail: dict) -> dict[str, dict]:
 # --- find_work ---------------------------------------------------------------------
 
 
+def test_find_work_on_a_task_with_a_long_handoff_thread_is_complete(tmp_path):
+    # Live on lobster: 19 handoff comments carrying the UUID made Todoist read "partial".
+    handoffs = tuple(
+        _comment(f"6Jf8H{n:04d}aaaaaa", "6Jf8B0001aaaaaaa", f"Handoff {n} | {REQ}")
+        for n in range(25)
+    )
+    w = World(tmp_path, world_with(brief(), comments=handoffs))
+    found = w.find(REQ)
+    assert found["sources"]["todoist"] == "ok"
+    [candidate] = found["candidates"]
+    [entry] = [e for e in candidate["evidence"] if e["provider"] == "todoist"]
+    assert entry["matched_in"] == {"comment": 25, "task": 1}
+
+
+def test_find_work_says_rate_limited_when_the_limiter_stopped_the_search(tmp_path):
+    w = World(tmp_path, world_with(brief(), brief("6Jf8B0002aaaaaaa")))
+    w.services.bucket = TokenBucket(rate=0.0001, burst=2)
+    found = w.find(REQ)
+    assert found["sources"]["todoist"] == "rate_limited"
+
+
 def test_find_work_registers_work_the_sources_hold(tmp_path):
     w = World(tmp_path, world_with(brief(), comments=(findings(),)))
     found = w.find(REQ)

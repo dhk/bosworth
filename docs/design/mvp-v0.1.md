@@ -182,6 +182,12 @@ Rules for all adapters:
 - **What it reads:** pull requests, issues (an issue number that is a pull request reads as the pull request) and commits, plus one page (100) of comments for identifiers and one page of check runs for the `checks` rollup. A bare commit SHA is looked for in each pack repository. `search` is `GET /search/issues` for the text as a quoted phrase, with `repo:` qualifiers for the pack's repositories; a hit GitHub returns from any other repository is dropped. A search that read nothing before a timeout reports the source as `failed`, not `partial` (AT-D12).
 - **Search budget and hit errors:** GitHub allows an installation 30 searches a minute apart from its other reads, so searches draw on their own budget per connection (24 a minute, bursts of 6); past it the source reports `rate_limited` and nothing is sent. A hit that has gone since the search is dropped; a hit GitHub refuses to read (401 or 403) fails the search as `needs_reauth`; a hit that reads badly makes the answer `partial`.
 
+#### Search limits after live use (Todoist)
+
+- **What the limit counts:** a search's `max_results` counts work items, not hits. A Todoist task and every matching comment on it are one item; a project's own matching comments are one item. On lobster one task's 19 handoff comments, each carrying the request UUID, filled all 20 places and made Todoist read `partial`. A task's matching comments now stop at 50 (more marks the answer `partial`), and a search that finds exactly the limit is complete.
+- **Why a search stopped:** `SearchResult.stopped_by` names the egress failure that cut a partial search short. When it is `rate_limited` the source reports `rate_limited`, not `partial`; a search that found nothing before the failure fails as before.
+- **Waiting for the bucket:** when the per-tenant, per-actor bucket is empty and its next token is at most 2 seconds away (and before the deadline), the egress client waits for it instead of failing. A Todoist search reads every task's comments, about 57 requests for Agent Coordination, so without the wait it outran the 10-request burst.
+
 ### 6.1 Credential handling
 
 - Stored in a separate `credentials` table as AES-256-GCM ciphertext with a per-row nonce and the row's `(tenant_id, connection_id)` as associated data. The key-encryption key comes from the host secret store (decision D6: systemd encrypted credentials), never from the repository, environment files checked into git, or the database.

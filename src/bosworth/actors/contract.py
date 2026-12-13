@@ -113,10 +113,15 @@ class SourceObject:
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
-    """Objects found, and whether the search stopped early (deadline or limit)."""
+    """Objects found, and whether the search stopped early (deadline or limit).
+
+    ``stopped_by`` names the egress failure that cut a partial search short
+    (``rate_limited``, ``deadline`` and so on), so a caller can say why.
+    """
 
     objects: tuple[SourceObject, ...]
     partial: bool = False
+    stopped_by: str | None = None
 
 
 @runtime_checkable

@@ -250,7 +250,8 @@ class _Sources:
             self.mark(actor.id, "failed")
             return ()
         if result.partial:
-            self.mark(actor.id, "partial")
+            limited = result.stopped_by == "rate_limited"
+            self.mark(actor.id, "rate_limited" if limited else "partial")
         return tuple(
             o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
         )
