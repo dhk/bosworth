@@ -35,7 +35,7 @@ def world(conn):
 
 
 def write_vault_key(path) -> str:
-    """A fresh random 32-byte vault key, mode 0600, as systemd would provide it."""
+    """A fresh random 32-byte vault key file, mode 0600."""
     import os
 
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import stat
+import struct
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -71,6 +72,36 @@ class VaultError(Exception):
     """The vault key or a sealed credential cannot be used. Holds no secret material."""
 
 
+_ACL_XATTR = "system.posix_acl_access"
+_ACL_VERSION = 2
+_ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP = 0x02, 0x04, 0x08
+_ACL_READ = 4
+
+
+def _acl_reads_only_us(file: Path) -> bool:
+    """True if the group bits are an ACL mask that lets only this process's user read.
+
+    systemd hands a credential to a non-root ``User=`` by adding a named-user ACL entry
+    (``fd_add_uid_acl_permission`` in its exec-credential.c), so ``stat()`` reports the
+    ACL mask in the group bits, ``r--r-----``, though no group can read the file. Any
+    read grant to a group, or to another named user, still refuses.
+    """
+    try:
+        raw = os.getxattr(file, _ACL_XATTR)
+    except (OSError, AttributeError):
+        return False
+    if len(raw) < 4 or (len(raw) - 4) % 8 or struct.unpack_from("<I", raw)[0] != _ACL_VERSION:
+        return False
+    me = os.geteuid()
+    for offset in range(4, len(raw), 8):
+        tag, perm, ident = struct.unpack_from("<HHI", raw, offset)
+        if not perm & _ACL_READ:
+            continue
+        if tag in (_ACL_GROUP_OBJ, _ACL_GROUP) or (tag == _ACL_USER and ident != me):
+            return False
+    return True
+
+
 def load_key(path: str | os.PathLike[str]) -> bytes:
     """Read a 32-byte key file: raw bytes, or base64 of 32 bytes (whitespace ignored)."""
     file = Path(path)
@@ -80,7 +111,7 @@ def load_key(path: str | os.PathLike[str]) -> bytes:
         raise VaultError("vault key file cannot be read") from None
     if not stat.S_ISREG(info.st_mode):
         raise VaultError("vault key path is not a regular file")
-    if info.st_mode & 0o077:
+    if info.st_mode & 0o007 or (info.st_mode & 0o070 and not _acl_reads_only_us(file)):
         raise VaultError("vault key file must not be readable by group or others")
     data = file.read_bytes()
     if len(data) == KEY_BYTES:
