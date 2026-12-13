@@ -114,14 +114,18 @@ Expect `401` with `resource_metadata="https://$TSHOST/bosworth/.well-known/oauth
 and a document whose `resource` is exactly `https://$TSHOST/bosworth/mcp` and whose
 `authorization_servers` is `["https://$AUTHKIT"]`.
 
-Optional: clients that ignore the 401 header look for the RFC 9728 location at the
-root of the host. To answer there too:
+Also publish the RFC 9728 location at the root of the host. A client that ignores the
+401 header looks there, and Wingman on the same host already needs the same route
+(`/.well-known/oauth-protected-resource/shared/mcp`) for Claude to sign in:
 
 ```sh
 sudo tailscale funnel --bg --https=443 \
   --set-path=/.well-known/oauth-protected-resource/bosworth/mcp \
   http://127.0.0.1:8471/.well-known/oauth-protected-resource/bosworth/mcp
+curl -s "https://$TSHOST/.well-known/oauth-protected-resource/bosworth/mcp"; echo
 ```
+
+The second `curl` should print the same document as the first.
 
 **1g. AuthKit.** This step assumes the AuthKit environment is already set up as design
 §5.1 describes: Google sign-in on, Client ID Metadata Documents and Dynamic Client
