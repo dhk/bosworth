@@ -189,11 +189,16 @@ fails, it stops there and the running service is left alone.
   sudo git pull --ff-only
   sudo env UV_PYTHON_INSTALL_DIR=/opt/bosworth-python UV_PYTHON_PREFERENCE=only-managed \
     UV_PROJECT_ENVIRONMENT=/opt/bosworth/.venv \
-    "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12
+    "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12 \
+    --reinstall-package bosworth
   sudo systemctl restart bosworth
   curl -fsS http://127.0.0.1:8471/healthz; echo
 ) || echo "UPDATE STOPPED at the step above: read its error before going on"
 ```
+
+`--reinstall-package bosworth` matters: Bosworth is installed as a copy
+(`--no-editable`), and uv rebuilds that copy only when `pyproject.toml` changes, so
+without it a pull leaves the old code running.
 
 Roll back to the previous commit the same way, with
 `sudo git checkout "$(cat /tmp/bosworth-previous)"` in place of `git pull`. A release
