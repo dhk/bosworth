@@ -184,7 +184,7 @@ fails, it stops there and the running service is left alone.
 ```sh
 ( set -eu
   cd /opt/bosworth
-  git rev-parse --short HEAD > /tmp/bosworth-previous    # remember where you were
+  sudo git rev-parse --short HEAD > /tmp/bosworth-previous  # remember where you were
   sudo systemctl start bosworth-backup.service           # fresh backup first, or stop
   sudo git pull --ff-only
   sudo env UV_PYTHON_INSTALL_DIR=/opt/bosworth-python UV_PYTHON_PREFERENCE=only-managed \
