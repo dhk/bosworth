@@ -244,6 +244,49 @@ def test_find_work_registers_work_the_sources_hold(tmp_path):
     assert w.counts()["work_items"] == 1
 
 
+def test_find_work_shows_each_link_once_with_what_matched_there(tmp_path):
+    # Todoist has no link to a comment, so every comment carrying the UUID points at its
+    # task's link. One evidence entry per link, counting the matches by kind.
+    notes = tuple(
+        _comment(f"6Jf8F000{n}aaaaaaa", "6Jf8B0001aaaaaaa", f"Update {n} on {REQ}")
+        for n in range(2, 6)
+    )
+    w = World(tmp_path, world_with(brief(), comments=(findings(), *notes)))
+    [candidate] = w.find(REQ)["candidates"]
+    [entry] = candidate["evidence"]
+    assert entry["url"].endswith("6Jf8B0001aaaaaaa")
+    assert entry["kind"] == "task"
+    assert entry["matched_in"] == {"comment": 5, "task": 1}
+    assert entry["matched_on"] == "request_uuid"
+    task_ref = repository.get_source_ref(w.conn, w.scope, entry["source_ref_id"])
+    assert task_ref.kind == "task"
+    # asking again does not count the same objects twice
+    [again] = w.find(REQ)["candidates"][0]["evidence"]
+    assert again["matched_in"] == {"comment": 5, "task": 1}
+
+
+def test_find_work_counts_comments_on_a_task_that_did_not_match_under_that_task(tmp_path):
+    other = _task("6Jf8B0002aaaaaaa", IN, "Follow-up", "No identifier here")
+    notes = tuple(_comment(f"6Jf8F000{n}aaaaaaa", "6Jf8B0002aaaaaaa", f"See {REQ}") for n in (2, 3))
+    w = World(tmp_path, world_with(brief(), other, comments=(findings(), *notes)))
+    [candidate] = w.find(REQ)["candidates"]
+    entries = {e["url"].rsplit("-", 1)[-1].rsplit("/", 1)[-1]: e for e in candidate["evidence"]}
+    assert entries["6Jf8B0001aaaaaaa"]["matched_in"] == {"comment": 1, "task": 1}
+    assert entries["6Jf8B0002aaaaaaa"]["kind"] == "comment"
+    assert entries["6Jf8B0002aaaaaaa"]["matched_in"] == {"comment": 2}
+
+
+def test_find_work_lists_a_link_once_when_it_matched_in_more_than_one_way(tmp_path):
+    # The task matches by its link, its comment by the UUID: one link, one entry.
+    w = World(tmp_path, world_with(brief(), comments=(findings(),)))
+    w.work_for(REQ)
+    link = task_link("6Jf8B0001aaaaaaa", "For Muse")
+    [candidate] = w.find(f"{link} {REQ}")["candidates"]
+    [entry] = candidate["evidence"]
+    assert entry["kind"] == "task"
+    assert entry["matched_in"] == {"comment": 1, "task": 1}
+
+
 def test_find_work_reads_the_owner_account_before_searching(tmp_path):
     w = World(tmp_path, world_with(brief()))
     w.find(REQ)

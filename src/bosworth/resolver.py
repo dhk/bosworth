@@ -642,7 +642,42 @@ class _Candidate:
     match: str
     confidence: str
     evidence: list[dict[str, object]] = field(default_factory=list)
+    seen: set[str] = field(default_factory=set)  # source refs already counted
+    by_link: dict[tuple[object, ...], dict[str, object]] = field(default_factory=dict)
 
+    def cite(self, entry: dict[str, object], link: tuple[object, ...]) -> None:
+        """Count ``entry`` under the evidence for what its link opens: one entry each.
+
+        ``link`` names the object a link opens, so two spellings of one task's link
+        count once. Todoist has no link to a comment, so each comment that carries an
+        identifier points at its task; listed one by one they repeat that task. The
+        entry names the object the link is for when that object matched too (a task
+        over its comments), and ``matched_in`` counts the matches by kind. A link that
+        matched in more than one way (its own URL, a UUID in a comment) is still one
+        entry, under the first way it matched, which is the strongest.
+        """
+        ref_id = str(entry["source_ref_id"])
+        if ref_id in self.seen:
+            return
+        key = link
+        existing = self.by_link.get(key)
+        if existing is None:
+            if len(self.evidence) >= MAX_EVIDENCE:
+                return
+            existing = dict(entry, matched_in={})
+            self.by_link[key] = existing
+            self.evidence.append(existing)
+        self.seen.add(ref_id)
+        kind = str(entry["kind"])
+        counts = existing["matched_in"]
+        tally = dict(counts) if isinstance(counts, dict) else {}
+        tally[kind] = tally.get(kind, 0) + 1
+        existing["matched_in"] = dict(sorted(tally.items()))
+        if existing["kind"] == "comment" and kind != "comment":
+            existing.update(source_ref_id=ref_id, kind=kind, url=entry["url"])
+
+
+MAX_EVIDENCE = 10  # links per candidate
 
 _RANKS = {"exact_identifier": 0, "source_link": 1, "live_identifier": 2, "title_text": 3}
 
@@ -651,9 +686,19 @@ def _evidence(item: Artifact, matched_on: str) -> dict[str, object]:
     return {
         "source_ref_id": item.id,
         "provider": item.actor_id,
+        "kind": item.ref.kind,
         "url": item.ref.url,
         "matched_on": matched_on,
     }
+
+
+def _link_key(sources: _Sources, entry: dict[str, object]) -> tuple[object, ...]:
+    """What an evidence link opens: the object its actor's link rule names, else the URL."""
+    url = entry["url"]
+    target = parse_link(sources, url) if isinstance(url, str) and url else None
+    if target is not None and target.native_id is not None:
+        return (target.actor_id, target.kind, target.native_id)
+    return (entry["provider"], url or entry["source_ref_id"])
 
 
 def _hit(obj: SourceObject, matched_on: str) -> dict[str, object]:
@@ -708,11 +753,18 @@ def find_work(
         confidence = "candidate" if how == "title_text" else "verified"
         found = candidates.get(work.work_id)
         if found is None or rank < found.rank:
-            found = _Candidate(work, rank, match, confidence, found.evidence if found else [])
+            found = _Candidate(
+                work,
+                rank,
+                match,
+                confidence,
+                found.evidence if found else [],
+                found.seen if found else set(),
+                found.by_link if found else {},
+            )
             candidates[work.work_id] = found
         for entry in evidence:
-            if entry not in found.evidence and len(found.evidence) < 10:
-                found.evidence.append(entry)
+            found.cite(entry, _link_key(sources, entry))
 
     with _Sources(conn, scope, services) as sources:
         how = route(sources, query)
