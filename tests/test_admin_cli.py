@@ -312,3 +312,39 @@ def test_pack_commands(db, tenant, capsys):
     code, _, err = run(db, capsys, *disable)
     assert code == 1 and "not enabled" in err
     assert run(db, capsys, "list-packs", "--tenant", tenant)[1] == ""
+
+
+def test_audit_tail_shows_newest_first_with_principal(db, capsys):
+    from bosworth.store.db import connect
+
+    conn = connect(db)
+    SqliteAuditSink(conn).emit(
+        AuditEvent(
+            operation="tools/call",
+            decision="deny",
+            reason="not_a_member",
+            issuer="https://auth.example.test",
+            subject="user_first",
+        )
+    )
+    conn.close()
+    code, out, _ = run(db, capsys, "audit-tail", "--limit", "5")
+    assert code == 0
+    first = out.splitlines()[0].split("\t")
+    assert first[1:] == [
+        "deny",
+        "not_a_member",
+        "tools/call",
+        "https://auth.example.test",
+        "user_first",
+        "-",
+    ]
+    # The read itself is audited; it shows up first next time.
+    _, out, _ = run(db, capsys, "audit-tail", "--limit", "1")
+    assert out.split("\t")[3] == "admin:audit_tail"
+
+
+@pytest.mark.parametrize("limit", ["0", "1001"])
+def test_audit_tail_limit_is_bounded(db, capsys, limit):
+    code, _, err = run(db, capsys, "audit-tail", "--limit", limit)
+    assert code == 1 and "--limit" in err

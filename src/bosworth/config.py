@@ -21,15 +21,18 @@ Rules:
   ``$CREDENTIALS_DIRECTORY/bosworth-vault-key``, where systemd puts an encrypted
   credential (decision D6). Required whenever ``BOSWORTH_DB_PATH`` is set. Only the
   path is read here; the key file itself is read when the app is built.
-* The resource URL is the canonical MCP endpoint: ``<scheme>://<host>/mcp`` with no
-  trailing slash, query, fragment or user info. The same string later becomes the
-  protected-resource ``resource``, the expected ``aud`` and the SDK's
-  ``resource_server_url`` (design §5.1).
+* The resource URL is the canonical public MCP endpoint: ``<scheme>://<host>/mcp``, or
+  ``<scheme>://<host>/<mount>/mcp`` when a reverse proxy publishes Bosworth under one
+  path segment and strips it before forwarding (Tailscale Funnel ``--set-path`` does,
+  design §4 Deployment). No trailing slash, query, fragment or user info. The same
+  string becomes the protected-resource ``resource`` and the expected ``aud``
+  (design §5.1). The process itself always serves ``/mcp``.
 """
 
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -54,6 +57,8 @@ DEFAULT_RATE_LIMIT_PER_MINUTE = 60
 VAULT_CREDENTIAL_NAME = "bosworth-vault-key"
 MAX_RATE_LIMIT_PER_MINUTE = 100_000
 MCP_PATH = "/mcp"
+# One optional path segment a proxy strips before forwarding, e.g. "/bosworth".
+MOUNT_PATTERN = re.compile(r"/[a-z0-9][a-z0-9-]{0,62}")
 
 _FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
 
@@ -82,6 +87,16 @@ class Settings:
     @property
     def is_production(self) -> bool:
         return self.environment is Environment.PRODUCTION
+
+    @property
+    def mount_path(self) -> str:
+        """The path a proxy strips before forwarding: ``""`` or e.g. ``"/bosworth"``."""
+        return mount_path(self.resource_url)
+
+
+def mount_path(resource_url: str) -> str:
+    """The part of the resource URL's path before ``/mcp`` (already validated)."""
+    return urlsplit(resource_url).path.removesuffix(MCP_PATH)
 
 
 def _flag_is_set(value: str | None) -> bool:
@@ -128,6 +143,17 @@ def _check_url(name: str, value: str, *, require_https: bool, path: str | None) 
     return problems
 
 
+def _check_resource_path(value: str) -> list[str]:
+    path = urlsplit(value).path
+    mount = path.removesuffix(MCP_PATH)
+    if path.endswith(MCP_PATH) and (mount == "" or MOUNT_PATTERN.fullmatch(mount)):
+        return []
+    return [
+        "BOSWORTH_RESOURCE_URL path must be /mcp or /<mount>/mcp, with one lower-case"
+        " mount segment and no trailing slash"
+    ]
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Build ``Settings`` from ``env`` (defaults to ``os.environ``) or raise ``ConfigError``."""
     source = os.environ if env is None else env
@@ -160,9 +186,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if not resource_url:
         problems.append("BOSWORTH_RESOURCE_URL is required")
     else:
-        problems += _check_url(
-            "BOSWORTH_RESOURCE_URL", resource_url, require_https=production, path=MCP_PATH
+        url_problems = _check_url(
+            "BOSWORTH_RESOURCE_URL", resource_url, require_https=production, path=None
         )
+        problems += url_problems or _check_resource_path(resource_url)
 
     jwks_url = source.get("BOSWORTH_JWKS_URL", "").strip() or None
     if verifier == "authkit_jwks" and jwks_url is None:

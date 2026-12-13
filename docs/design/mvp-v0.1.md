@@ -114,6 +114,8 @@ The [feasibility brief](../research/2026-09-20-bosworth-feasibility-brief.md) re
 
 **Deployment (recommended, decision D4):** one process under systemd on the owner's always-on Linux host, published over HTTPS by Tailscale Funnel. Single instance; SQLite is acceptable because there is one writer process. Moving to a managed host is a later decision driven by availability needs, not by v0.1.
 
+*PR 5 note:* Funnel serves only the `ts.net` name on ports 443, 8443 and 10000, and lobster already publishes other services there. Bosworth therefore shares port 443 under the path `/bosworth`, which Funnel strips before forwarding: the public MCP URL is `https://<host>.ts.net/bosworth/mcp` and the process serves `/mcp` on `127.0.0.1:8471`. The 401 challenge then advertises the metadata inside the mount (`…/bosworth/.well-known/oauth-protected-resource`), because the RFC 9728 root location may belong to another service; the root location is still served for a proxy that forwards it. Steps, backups, restore, rollback and revocation are in [docs/runbook.md](../runbook.md); unit files are in `deploy/`.
+
 ## 5. Inbound authorization (client → Bosworth)
 
 ### 5.1 Issuer and registration
@@ -121,7 +123,7 @@ The [feasibility brief](../research/2026-09-20-bosworth-feasibility-brief.md) re
 - **Issuer (decision D2):** WorkOS AuthKit as the OAuth 2.1 authorization server. Bosworth is a resource server only; it implements no authorization server and no custom cryptography. AuthKit issues JWT access tokens verifiable against its JWKS, supports Client ID Metadata Documents (CIMD, off by default, enabled in its dashboard) and Dynamic Client Registration (DCR), and binds `aud` to a registered resource indicator ([WorkOS MCP docs](https://workos.com/docs/authkit/mcp)). Sign-in: Google social login, owner account only for the pilot.
 - **Registration:** enable CIMD and DCR. Claude uses CIMD when the authorization server advertises `client_id_metadata_document_supported: true` and `none` in `token_endpoint_auth_methods_supported`, otherwise DCR ([Claude connector authentication](https://claude.com/docs/connectors/building/authentication)). The MCP 2026-07-28 authorization spec makes CIMD the SHOULD and marks DCR deprecated but allowed ([spec](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)).
 - **Redirects** to allow at the issuer: `https://claude.ai/api/mcp/auth_callback` (Claude web, Desktop, mobile) and port-agnostic loopback `http://localhost/callback` and `http://127.0.0.1/callback` (Claude Code).
-- **Resource indicator:** the canonical server URL, `https://<host>/mcp`, no trailing slash. Configured once; the same string is `resource` in protected-resource metadata, the expected `aud`, and `AuthSettings.resource_server_url`.
+- **Resource indicator:** the canonical server URL, `https://<host>/mcp` (or `https://<host>/<mount>/mcp` behind a path-stripping proxy, §4), no trailing slash. Configured once; the same string is `resource` in protected-resource metadata, the expected `aud`, and `AuthSettings.resource_server_url`.
 
 ### 5.2 Discovery and challenges
 
@@ -344,7 +346,7 @@ Bosworth never writes an event it did not observe, never infers activity, and ne
 - **Not persisted:** document bodies, task descriptions and comment bodies, issue/PR bodies, transcripts, tokens. Bodies are read transiently in memory to extract identifiers and links and to quote short spans into a packet at assembly time; they are discarded after the request. Storing excerpts would need owner consent and a separate content contract (decision D12).
 - **Deletion:** `bosworth admin delete work <id>` and `… source <id>` remove rows and `journal_payloads`, leaving tombstone journal events (`type`, time, actor, no content). Disconnecting a provider deletes its credential.
 - **Retention defaults (decision D5):** audit 180 days; journal summaries kept for the pilot; backups 14 daily copies.
-- **Backups:** nightly `sqlite3 .backup` to a file encrypted with a key from the host secret store; a restore smoke test runs in CI against a fixture database and in the runbook against the real one.
+- **Backups:** nightly `sqlite3 .backup` to a file encrypted with a key from the host secret store; a restore smoke test runs in CI against a fixture database and in the runbook against the real one. *PR 5:* AES-256-GCM with a key derived by HKDF from the vault key (one secret to keep; the vault key is not reused directly); `bosworth admin backup` and `restore`, the latter only into a fresh path.
 - **Audit:** allowed and denied tool calls, transport 401/403 (with reason code, no token), validation failures and admin CLI actions. Audit records never reveal whether an object exists in another tenant to anyone but the operator.
 
 ## 11. Work-trail resolution and context assembly

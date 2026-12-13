@@ -1,0 +1,48 @@
+# Bosworth MCP server (design §4 Deployment, decisions D4 and D6). Install steps: docs/runbook.md.
+# Listens on 127.0.0.1 only; Tailscale Funnel is the one way in from outside.
+[Unit]
+Description=Bosworth read-only MCP server
+Documentation=https://github.com/dhk/bosworth/blob/main/docs/runbook.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=bosworth
+Group=bosworth
+EnvironmentFile=/etc/bosworth/bosworth.env
+# The vault key, sealed with systemd-creds (TPM2-bound where lobster has one). systemd
+# decrypts it into $CREDENTIALS_DIRECTORY for this service only; Bosworth reads it there.
+LoadCredentialEncrypted=bosworth-vault-key:/etc/credstore.encrypted/bosworth-vault-key
+StateDirectory=bosworth bosworth/backups
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/opt/bosworth/.venv/bin/bosworth check-config
+ExecStart=/opt/bosworth/.venv/bin/bosworth serve
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

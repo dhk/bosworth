@@ -1,0 +1,268 @@
+# Bosworth runbook (lobster)
+
+How to deploy, check, back up, restore, roll back and revoke Bosworth on the owner's
+always-on Linux host (design §4 Deployment, decisions D4, D5, D6). Every block is meant
+to be pasted as is, after setting the variables in [Values you need](#values-you-need).
+AT-F5 asks for each procedure here to be run once with notes; record those runs in
+[Run log](#run-log).
+
+Layout on the host:
+
+| What | Where | Owner, mode |
+|---|---|---|
+| Code (git checkout) | `/opt/bosworth` | root, read-only to the service |
+| Python and dependencies | `/opt/bosworth/.venv`, `/opt/bosworth-python` | root |
+| Settings (no secrets) | `/etc/bosworth/bosworth.env` | root:bosworth 0640 |
+| Vault key, sealed by systemd-creds | `/etc/credstore.encrypted/bosworth-vault-key` | root 0600 |
+| Database | `/var/lib/bosworth/bosworth.db` | bosworth 0600 |
+| Backups (encrypted, 14 kept) | `/var/lib/bosworth/backups` | bosworth 0600 |
+| Units | `bosworth.service`, `bosworth-backup.service`, `bosworth-backup.timer` | |
+
+The process listens on `127.0.0.1:8471` only. Tailscale Funnel publishes it at
+`https://<host>.ts.net/bosworth/…` and strips `/bosworth` before forwarding, so the
+public MCP URL is `https://<host>.ts.net/bosworth/mcp` while the process serves `/mcp`.
+
+## Values you need
+
+```sh
+AUTHKIT=your-env.authkit.app          # AuthKit domain from the WorkOS dashboard
+TSHOST=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+echo "$TSHOST"                        # e.g. lobster.tail1234.ts.net
+```
+
+You need sudo on the host, `git`, `uv` (`command -v uv`; install from
+https://docs.astral.sh/uv/ if missing), systemd 250 or later (`systemctl --version`)
+and Tailscale with Funnel allowed for this machine in the tailnet policy.
+
+## 1. Deploy (first time)
+
+**1a. Check the port and what Funnel already publishes.**
+
+```sh
+ss -ltn 'sport = :8471'               # expect no listener
+tailscale funnel status
+```
+
+If `https://$TSHOST` (port 443) is listed as *tailnet only*, stop: turning Funnel on for
+443 would publish everything on that port. Use a free Funnel port (8443 or 10000)
+instead, without a path (see [Funnel on its own port](#funnel-on-its-own-port)).
+
+**1b. User, code and dependencies.**
+
+```sh
+sudo useradd --system --home-dir /var/lib/bosworth --no-create-home \
+  --shell /usr/sbin/nologin bosworth
+sudo git clone https://github.com/dhk/bosworth /opt/bosworth
+cd /opt/bosworth
+sudo env UV_PYTHON_INSTALL_DIR=/opt/bosworth-python UV_PYTHON_PREFERENCE=only-managed \
+  UV_PROJECT_ENVIRONMENT=/opt/bosworth/.venv \
+  "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12
+/opt/bosworth/.venv/bin/bosworth --version
+```
+
+`only-managed` keeps Python under `/opt/bosworth-python`, which the service can read;
+a Python under a home directory would be hidden from it by `ProtectHome`.
+
+**1c. Vault key.** 32 random bytes, sealed by systemd so only the units can read them.
+`auto` binds the key to the TPM2 chip as well as the host key when lobster has one.
+
+```sh
+systemd-creds has-tpm2 | head -1      # "yes" or "partial" means TPM2 is used
+sudo install -d -m 0700 /etc/credstore.encrypted
+head -c 32 /dev/urandom | sudo systemd-creds encrypt --with-key=auto \
+  --name=bosworth-vault-key - /etc/credstore.encrypted/bosworth-vault-key
+```
+
+The key is never shown and never written in clear. Backups are encrypted with a key
+derived from it and stay on lobster (D5), so losing lobster's disk loses both together;
+an offline copy of the key only becomes useful once backups also leave lobster.
+
+**1d. Settings.**
+
+```sh
+sudo install -d -m 0750 -o root -g bosworth /etc/bosworth
+sed -e "s/AUTHKIT_DOMAIN/$AUTHKIT/" -e "s/TAILNET_HOST/$TSHOST/" \
+  /opt/bosworth/deploy/bosworth.env.example | sudo tee /etc/bosworth/bosworth.env >/dev/null
+sudo chown root:bosworth /etc/bosworth/bosworth.env
+sudo chmod 0640 /etc/bosworth/bosworth.env
+grep -E 'ISSUER|RESOURCE' /etc/bosworth/bosworth.env
+```
+
+**1e. Units.** The service refuses to start on any bad setting (`check-config` runs
+first) and creates the database on first start.
+
+```sh
+sudo install -m 0644 /opt/bosworth/deploy/systemd/bosworth.service \
+  /opt/bosworth/deploy/systemd/bosworth-backup.service \
+  /opt/bosworth/deploy/systemd/bosworth-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bosworth.service bosworth-backup.timer
+systemctl --no-pager status bosworth
+curl -s http://127.0.0.1:8471/healthz; echo        # {"status":"ok",...}
+```
+
+**1f. Funnel.** Adds a path to port 443 beside what is there already.
+
+```sh
+sudo tailscale funnel --bg --https=443 --set-path=/bosworth http://127.0.0.1:8471
+tailscale funnel status
+curl -si -X POST "https://$TSHOST/bosworth/mcp" | grep -iE '^HTTP|www-authenticate'
+curl -s "https://$TSHOST/bosworth/.well-known/oauth-protected-resource"; echo
+```
+
+Expect `401` with `resource_metadata="https://$TSHOST/bosworth/.well-known/oauth-protected-resource"`,
+and a document whose `resource` is exactly `https://$TSHOST/bosworth/mcp` and whose
+`authorization_servers` is `["https://$AUTHKIT"]`.
+
+Optional: clients that ignore the 401 header look for the RFC 9728 location at the
+root of the host. To answer there too:
+
+```sh
+sudo tailscale funnel --bg --https=443 \
+  --set-path=/.well-known/oauth-protected-resource/bosworth/mcp \
+  http://127.0.0.1:8471/.well-known/oauth-protected-resource/bosworth/mcp
+```
+
+**1g. AuthKit.** In the WorkOS dashboard (AuthKit, MCP settings), set the resource
+indicator to exactly `https://$TSHOST/bosworth/mcp`. Tokens are then issued with that
+`aud`, which is what Bosworth checks.
+
+**1h. Tenant, member and pack.** `bosworth-admin` runs `bosworth admin` as the service
+user with the service's settings and vault key.
+
+```sh
+A="sudo /opt/bosworth/deploy/bosworth-admin"
+$A add-tenant --name owner                 # prints tn_…
+TENANT=tn_...                              # paste it
+```
+
+Your AuthKit user ID (`user_…`) is in the WorkOS dashboard under Users once you have
+signed in through AuthKit. If you have not yet, do step 1i first: the sign-in works,
+the tool call is refused, and the refusal shows your ID:
+
+```sh
+$A audit-tail --limit 5                    # issuer and subject of the refused call
+$A add-member --tenant "$TENANT" --issuer "https://$AUTHKIT" --subject user_...
+$A enable-pack --tenant "$TENANT" --pack agent-coordination \
+  --allow todoist=TODOIST_PROJECT_ID --allow github=OWNER/REPO
+$A list-packs --tenant "$TENANT"
+```
+
+**1i. Connect from Claude (AT-B4).** Claude, Settings, Connectors, Add custom
+connector, URL `https://$TSHOST/bosworth/mcp`, then Connect and sign in with Google.
+In a chat, ask Claude to call Bosworth's `list_capabilities`. Record:
+
+- the tools Claude lists (this build registers two: `list_capabilities`,
+  `get_connection_status`; AT-B4's "five" applies once all tools exist);
+- the answer (every source reads unavailable until its adapter lands in PR 6 to 9);
+- `$A audit-tail --limit 5`: an `allow` row with issuer `https://$AUTHKIT` and your
+  `user_…` subject;
+- `journalctl -u bosworth --since -10min`: any `access token refused` line, with its
+  reason.
+
+Two things the first sign-in settles (design §18 Q3): the token carries `bosworth:read`
+(otherwise every call gets `403 insufficient_scope`), and its header says `typ: at+jwt`
+(otherwise the log says `access token refused: typ not at+jwt`). Either one is a
+code or AuthKit change, not a host fix.
+
+## 2. Update and roll back
+
+```sh
+cd /opt/bosworth
+git rev-parse --short HEAD > /tmp/bosworth-previous     # remember where you were
+sudo systemctl start bosworth-backup.service            # fresh backup first
+sudo git pull --ff-only
+sudo env UV_PYTHON_INSTALL_DIR=/opt/bosworth-python UV_PYTHON_PREFERENCE=only-managed \
+  UV_PROJECT_ENVIRONMENT=/opt/bosworth/.venv \
+  "$(command -v uv)" sync --frozen --no-dev --no-editable --python 3.12
+sudo systemctl restart bosworth && curl -s http://127.0.0.1:8471/healthz; echo
+```
+
+Roll back to the previous commit the same way, with
+`sudo git checkout "$(cat /tmp/bosworth-previous)"` in place of `git pull`. A release
+that migrated the database cannot run on an older schema (the older code refuses a
+newer database): restore the backup taken before the update (section 3) after rolling
+the code back.
+
+If the unit files changed, reinstall them as in 1e and run `sudo systemctl daemon-reload`.
+
+## 3. Backups and restore
+
+The timer writes one encrypted backup a night and keeps 14. By hand:
+
+```sh
+sudo systemctl start bosworth-backup.service
+sudo ls -l /var/lib/bosworth/backups
+systemctl list-timers bosworth-backup.timer
+```
+
+Restore never writes over the live database. It writes a new file, checks it, and you
+swap files with the service stopped:
+
+```sh
+A="sudo /opt/bosworth/deploy/bosworth-admin"
+B=$(sudo ls -1 /var/lib/bosworth/backups | tail -1); echo "$B"
+$A --db /var/lib/bosworth/restored.db restore "/var/lib/bosworth/backups/$B"
+sudo systemctl stop bosworth
+TS=$(date +%Y%m%d%H%M%S)    # keep the replaced database, with its WAL, beside it
+for f in bosworth.db bosworth.db-wal bosworth.db-shm; do
+  sudo test -e "/var/lib/bosworth/$f" && sudo mv "/var/lib/bosworth/$f" "/var/lib/bosworth/replaced-$TS-$f"
+done
+sudo mv /var/lib/bosworth/restored.db /var/lib/bosworth/bosworth.db
+sudo systemctl start bosworth && curl -s http://127.0.0.1:8471/healthz; echo
+$A list-tenants
+```
+
+Restore drill (AT-F4 on the real database, nothing swapped): run the `restore` line,
+then `$A --db /var/lib/bosworth/restored.db list-tenants`, then
+`sudo rm /var/lib/bosworth/restored.db*`.
+
+## 4. Revoke access
+
+- **One person:** `$A revoke-member --tenant "$TENANT" --issuer "https://$AUTHKIT" --subject user_…`.
+  The next request is refused even with a valid token.
+- **A client or session:** in the WorkOS dashboard, revoke the user's sessions so the
+  refresh token stops working. An access token already issued lasts up to its lifetime
+  (5 minutes by default); membership revocation covers that window.
+- **Everything, now:** `sudo tailscale funnel --https=443 --set-path=/bosworth off`.
+
+## 5. Sources (from PR 6)
+
+`connect` reads the credential from standard input and seals it with the vault key;
+`disconnect` deletes it. Both are written up with each source's adapter. Rotating the
+vault key itself (re-sealing every credential) is not built yet.
+
+## Funnel on its own port
+
+If port 443 cannot be shared, publish Bosworth alone on 8443 or 10000, at the root:
+
+```sh
+sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8471
+sudo sed -i "s#^BOSWORTH_RESOURCE_URL=.*#BOSWORTH_RESOURCE_URL=https://$TSHOST:8443/mcp#" \
+  /etc/bosworth/bosworth.env
+sudo systemctl restart bosworth
+```
+
+The MCP URL, the AuthKit resource indicator and the connector URL then all become
+`https://$TSHOST:8443/mcp`.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Check |
+|---|---|---|
+| Service does not start | A setting is wrong; the log lists every problem | `journalctl -u bosworth -n 30` |
+| `vault key file cannot be read` | Credential missing or sealed on another host | `ls -l /etc/credstore.encrypted/` |
+| Claude loops back to sign-in | Token `aud` is not the exact MCP URL | AuthKit resource indicator (1g) |
+| `403 insufficient_scope` | Token lacks `bosworth:read` | AuthKit MCP default scopes |
+| `access token refused: typ not at+jwt` | AuthKit issues plain `JWT` tokens | Report it; needs a code decision |
+| `421` or `400` from `/mcp` | Host header differs from the resource URL's host | `BOSWORTH_RESOURCE_URL` matches `$TSHOST` |
+| Tool call refused, sign-in fine | Not a member yet | `$A audit-tail` then `add-member` (1h) |
+
+## Run log
+
+| Date | Procedure | Who | Notes |
+|---|---|---|---|
+| | Deploy (1) | | |
+| | Restore drill (3) | | |
+| | Roll back (2) | | |
+| | Revoke (4) | | |

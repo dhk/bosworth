@@ -80,11 +80,11 @@ class BearerGate:
         try:
             access = await self._verifier.verify(token)
         except InvalidToken as exc:
-            logger.info("bearer token refused: %s", exc)  # never logs the token
+            logger.info("access token refused: %s", exc)  # never logs the token
             await self._unauthorized(send, error="invalid_token")
             return
         except Exception:  # fail closed: an unexpected error is a refusal, not a 500
-            logger.exception("bearer token check failed unexpectedly")
+            logger.exception("access token check failed unexpectedly")
             await self._unauthorized(send, error="invalid_token")
             return
 

@@ -2,7 +2,7 @@
 
 ## Current state — 2026-12-12
 
-**Active branch:** `feat/pr4-actors-packs` (PR 4, against `main`)
+**Active branch:** `feat/pr5-deploy` (PR 5, against `main`)
 **Request UUID:** `7e6b9c24-31d8-4a5f-9e72-b8c4d0f136a9`
 
 The [MVP v0.1 design baseline](docs/design/mvp-v0.1.md) answers the handover
@@ -41,6 +41,7 @@ path from `--db` or `BOSWORTH_DB_PATH`. The policy and audit code is adapted
 from Experiment 005 with attribution (D14). Tests: AT-D6, AT-D7, AT-D8, AT-E3
 and AT-E4 at store level. The MCP app does not open the database yet; the
 capability tools in PR 4 wire it in. PR 3 was merged into `main` on 2026-12-12.
+PR 4 was merged into `main` on 2026-12-12.
 
 PR 4 adds sources and the first tools (design §7.4, §7.5, §12, §12.1):
 strict YAML actor manifests for Todoist, GitHub and Drive under
@@ -62,8 +63,21 @@ The order after PR 5 is Todoist first (owner, 2026-12-12): PR 6 Todoist, PR 7
 resolver and trail recovery on Todoist alone, PR 8 GitHub, PR 9 Drive, PR 10
 assembler, PR 11 live acceptance.
 
-**Next task:** PR 4 review and merge, then PR 5 (deploy on lobster with the
-AuthKit staging issuer; design §17).
+PR 5 deploys on lobster (design §4 Deployment, D4–D6): systemd units and an
+admin wrapper in `deploy/`, the env file template, and `docs/runbook.md`
+(deploy, update and roll back, backups and restore, revocation,
+troubleshooting). The resource URL may now carry one mount segment
+(`https://<host>.ts.net/bosworth/mcp`) because Funnel shares port 443 by path
+and strips it; the 401 then advertises metadata inside the mount. New operator
+commands: `backup` (AES-256-GCM, key derived from the vault key, 14 kept),
+`restore` (into a fresh path only), `audit-tail`. A deploy smoke test found
+that the log scrubber broke uvicorn's access log; it now keeps log arguments
+when that is safe. Tests: AT-F4 (restore passes AT-E3), mount discovery, deploy
+files. AT-B4 is a live check on lobster (runbook 1i).
+
+**Next task:** PR 5 review and merge, then the owner runs runbook section 1 on
+lobster and signs in from Claude (AT-B4; also settles design §18 Q3). Then PR 6
+(Todoist adapter).
 
 **Completion criterion for the baseline (met 2026-12-12):** Gate A in the design baseline —
 owner approval, and README, HANDOFF and the baseline agreeing on promise,

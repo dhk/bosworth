@@ -104,6 +104,14 @@ def test_http_allowed_in_development(good_env):
         "https:///mcp",
         "bosworth.example.test/mcp",
         "ftp://bosworth.example.test/mcp",
+        "https://bosworth.example.test/a/b/mcp",
+        "https://bosworth.example.test/Bosworth/mcp",
+        "https://bosworth.example.test/-x/mcp",
+        "https://bosworth.example.test//mcp",
+        "https://bosworth.example.test/bosworthmcp",
+        "https://bosworth.example.test/bosworth/mcp/",
+        "https://bosworth.example.test/bos%2Fworth/mcp",
+        "https://bosworth.example.test/../mcp",
     ],
 )
 def test_resource_url_must_be_canonical(good_env, url):
@@ -205,3 +213,19 @@ def test_bad_rate_limit_refused(good_env, value):
 def test_database_must_be_an_absolute_file_path(good_env, path):
     good_env["BOSWORTH_DB_PATH"] = path
     assert any("BOSWORTH_DB_PATH must be an absolute path" in p for p in problems_for(good_env))
+
+
+@pytest.mark.parametrize(
+    ("url", "mount"),
+    [
+        ("https://bosworth.example.test/mcp", ""),
+        ("https://lobster.example.ts.net/bosworth/mcp", "/bosworth"),
+        ("https://lobster.example.ts.net:8443/mcp", ""),
+    ],
+)
+def test_resource_url_may_sit_under_one_mount_segment(good_env, url, mount):
+    # Tailscale Funnel --set-path publishes under a path and strips it (design §4).
+    good_env["BOSWORTH_RESOURCE_URL"] = url
+    settings = load_settings(good_env)
+    assert settings.resource_url == url
+    assert settings.mount_path == mount

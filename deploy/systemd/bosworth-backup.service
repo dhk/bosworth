@@ -1,0 +1,39 @@
+# Nightly encrypted backup of the Bosworth database (design §10, decision D5: 14 kept).
+# Started by bosworth-backup.timer. Restore steps: docs/runbook.md.
+[Unit]
+Description=Bosworth encrypted database backup
+Documentation=https://github.com/dhk/bosworth/blob/main/docs/runbook.md
+
+[Service]
+Type=oneshot
+User=bosworth
+Group=bosworth
+EnvironmentFile=/etc/bosworth/bosworth.env
+LoadCredentialEncrypted=bosworth-vault-key:/etc/credstore.encrypted/bosworth-vault-key
+StateDirectory=bosworth bosworth/backups
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/bosworth/.venv/bin/bosworth admin backup --keep 14
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
