@@ -153,11 +153,16 @@ the tool call is refused, and the refusal shows your ID:
 
 ```sh
 $A audit-tail --limit 5                    # issuer and subject of the refused call
-$A add-member --tenant "$TENANT" --issuer "https://$AUTHKIT" --subject user_...
+SUBJECT=user_REPLACE_ME                    # the full subject from audit-tail
+$A add-member --tenant "$TENANT" --issuer "https://$AUTHKIT" --subject "$SUBJECT"
 $A enable-pack --tenant "$TENANT" --pack agent-coordination \
   --allow todoist=TODOIST_PROJECT_ID --allow github=OWNER/REPO
 $A list-packs --tenant "$TENANT"
 ```
+
+`add-member` refuses a subject or issuer that still holds a placeholder (`...`, `…`,
+`<`, `>`), and an issuer other than `BOSWORTH_ISSUER`; policy matches both exactly, so
+such a row could never let anyone in.
 
 **1i. Connect from Claude (AT-B4).** Claude, Settings, Connectors, Add custom
 connector, URL `https://$TSHOST/bosworth/mcp`, then Connect and sign in with Google.

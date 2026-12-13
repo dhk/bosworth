@@ -394,9 +394,9 @@ def test_at_d16_outside_pack_object_is_not_fetched(tw, issuer):
         with adapter_context(
             conn, scope, services, actor, connection, allowlist, services.monotonic() + 25
         ) as ctx:
-            assert actor.adapter.fetch(ctx, "projIn") == "projIn"
+            assert actor.adapter.fetch(ctx, "project", "projIn") == "projIn"
             with pytest.raises(OutsidePack) as exc:
-                actor.adapter.fetch(ctx, "projOut", link=link)
+                actor.adapter.fetch(ctx, "project", "projOut", link=link)
     finally:
         conn.close()
     assert str(exc.value) == "outside_pack: todoist projects"

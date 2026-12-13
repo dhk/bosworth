@@ -348,3 +348,56 @@ def test_audit_tail_shows_newest_first_with_principal(db, capsys):
 def test_audit_tail_limit_is_bounded(db, capsys, limit):
     code, _, err = run(db, capsys, "audit-tail", "--limit", limit)
     assert code == 1 and "--limit" in err
+
+
+@pytest.mark.parametrize(
+    ("issuer", "subject"),
+    [
+        ("https://auth.example.test", "user_..."),
+        ("https://auth.example.test", "user_…"),
+        ("https://auth.example.test", "<subject>"),
+        ("https://auth.example.test", " user_1"),
+        ("https://auth.example.test", ""),
+        ("https://AUTHKIT...", "user_1"),
+        ("auth.example.test", "user_1"),
+    ],
+)
+def test_add_member_refuses_placeholders_and_malformed_values(db, capsys, issuer, subject):
+    _, tenant, _ = run(db, capsys, "add-tenant", "--name", "pilot")
+    member = ("--tenant", tenant, "--issuer", issuer, "--subject", subject)
+    code, out, err = run(db, capsys, "add-member", *member)
+    assert code != 0 and out == ""
+    assert "placeholder" in err or "issuer" in err or "subject" in err
+    assert run(db, capsys, "list-members", "--tenant", tenant)[1] == ""
+
+
+def test_add_member_refuses_an_issuer_other_than_the_configured_one(db, capsys, monkeypatch):
+    _, tenant, _ = run(db, capsys, "add-tenant", "--name", "pilot")
+    monkeypatch.setenv("BOSWORTH_ISSUER", "https://auth.example.test")
+    wrong = ("--tenant", tenant, "--issuer", "https://other.example.test", "--subject", "user_1")
+    code, _, err = run(db, capsys, "add-member", *wrong)
+    assert code != 0 and "BOSWORTH_ISSUER" in err
+    right = ("--tenant", tenant, "--issuer", "https://auth.example.test/", "--subject", "user_1")
+    assert run(db, capsys, "add-member", *right)[:2] == (0, "member added")
+    # stored exactly as configured, without the trailing slash typed above
+    assert run(db, capsys, "list-members", "--tenant", tenant)[1].startswith(
+        "https://auth.example.test\tuser_1\t"
+    )
+
+
+def test_revoke_member_still_removes_a_placeholder_row(db, capsys):
+    """The first deploy stored ``user_...``; revoke must still be able to remove it."""
+    _, tenant, _ = run(db, capsys, "add-tenant", "--name", "pilot")
+    code, _, _ = run(
+        db,
+        capsys,
+        "revoke-member",
+        "--tenant",
+        tenant,
+        "--issuer",
+        "https://auth.example.test",
+        "--subject",
+        "user_...",
+    )
+    assert code != 0  # nothing to revoke, but not refused as a placeholder
+    assert "placeholder" not in capsys.readouterr().err

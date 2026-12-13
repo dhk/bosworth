@@ -41,10 +41,12 @@ def test_shipped_manifests_and_pack_load():
     }
 
 
-def test_shipped_actors_have_no_adapter_yet():
-    # Adapters arrive in PRs 6, 8 and 9; until then each actor is honestly unavailable.
+def test_shipped_adapters_are_todoist_only_so_far():
+    # Todoist arrives in PR 6, GitHub in PR 8 and Drive in PR 9; until then those two
+    # are honestly unavailable.
     registry = load_registry()
-    assert all(actor.adapter is None for actor in registry.actors.values())
+    with_adapter = {a.id for a in registry.actors.values() if a.adapter is not None}
+    assert with_adapter == {"todoist"}
 
 
 def test_every_shipped_capability_is_read_only():
