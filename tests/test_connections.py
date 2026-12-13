@@ -164,18 +164,71 @@ def test_enable_pack_checks_values_against_the_manifest(world, registry):
     assert store.enabled_actors(world.conn, bob, registry) == {}
 
 
-def test_enable_pack_replaces_the_previous_allowlist(world, registry):
+def test_enable_pack_adds_to_the_stored_allowlist_by_default(world, registry):
     pack = registry.pack("agent-coordination")
     admin = world.admin(world.tenant_a)
     store.enable_pack(world.conn, admin, registry, pack, {"todoist": ["p1", "p2"]})
-    store.enable_pack(world.conn, admin, registry, pack, {"todoist": ["p3"]})
+    change = store.enable_pack(
+        world.conn, admin, registry, pack, {"todoist": ["p2", "p3"], "github": ["dhk/bosworth"]}
+    )
+    expected = {"todoist": ("p1", "p2", "p3"), "github": ("dhk/bosworth",)}
+    assert change.allowlist == expected
+    assert change.added == {"todoist": ("p3",), "github": ("dhk/bosworth",)}
+    assert change.dropped == {}
     scope = world.authorize(ALICE, world.tenant_a, CAPABILITIES_READ)
     assert store.enabled_packs(world.conn, scope) == {
-        "agent-coordination": {"todoist": frozenset({"p3"})}
+        "agent-coordination": {
+            "todoist": frozenset({"p1", "p2", "p3"}),
+            "github": frozenset({"dhk/bosworth"}),
+        }
+    }
+    # re-enabling with no values keeps what is stored
+    assert store.enable_pack(world.conn, admin, registry, pack, {}).allowlist == expected
+
+
+def test_enable_pack_merge_respects_the_cap_on_the_merged_list(world, registry):
+    pack = registry.pack("agent-coordination")
+    admin = world.admin(world.tenant_a)
+    first = [f"p{i}" for i in range(store.MAX_ALLOWLIST_VALUES)]
+    store.enable_pack(world.conn, admin, registry, pack, {"todoist": first})
+    with pytest.raises(ValueError, match="too many"):
+        store.enable_pack(world.conn, admin, registry, pack, {"todoist": ["extra"]})
+
+
+def test_enable_pack_replace_starts_over_and_reports_what_it_dropped(world, registry):
+    pack = registry.pack("agent-coordination")
+    admin = world.admin(world.tenant_a)
+    store.enable_pack(
+        world.conn, admin, registry, pack, {"todoist": ["p1", "p2"], "github": ["dhk/bosworth"]}
+    )
+    change = store.enable_pack(world.conn, admin, registry, pack, {"todoist": ["p2"]}, replace=True)
+    assert change.allowlist == {"todoist": ("p2",)}
+    assert change.added == {}
+    assert change.dropped == {"todoist": ("p1",), "github": ("dhk/bosworth",)}
+    scope = world.authorize(ALICE, world.tenant_a, CAPABILITIES_READ)
+    assert store.enabled_packs(world.conn, scope) == {
+        "agent-coordination": {"todoist": frozenset({"p2"})}
     }
     assert store.disable_pack(world.conn, admin, "agent-coordination")
     assert store.enabled_packs(world.conn, scope) == {}
     assert world.conn.execute("SELECT count(*) FROM pack_allowlist").fetchone()[0] == 0
+
+
+def test_enable_pack_merge_drops_stored_values_the_manifest_no_longer_accepts(world, registry):
+    pack = registry.pack("agent-coordination")
+    admin = world.admin(world.tenant_a)
+    store.enable_pack(world.conn, admin, registry, pack, {"todoist": ["p1"]})
+    # a value stored under an older manifest, and one for an actor the pack dropped
+    world.conn.executemany(
+        "INSERT INTO pack_allowlist (tenant_id, pack_id, actor_id, value) VALUES (?, ?, ?, ?)",
+        [
+            (world.tenant_a, pack.id, "todoist", "not valid!"),
+            (world.tenant_a, pack.id, "slack", "C123"),
+        ],
+    )
+    change = store.enable_pack(world.conn, admin, registry, pack, {"todoist": ["p2"]})
+    assert change.allowlist == {"todoist": ("p1", "p2")}
+    assert change.dropped == {"slack": ("C123",), "todoist": ("not valid!",)}
 
 
 # --- Copilot round on PR 17 -----------------------------------------------------------
@@ -268,7 +321,7 @@ def test_pack_changes_are_journalled(world, registry):
         ).fetchall()
 
     store.enable_pack(world.conn, scope, registry, pack, {"todoist": ["abc"]})
-    store.enable_pack(world.conn, scope, registry, pack, {"todoist": ["def", "ghi"]})
+    store.enable_pack(world.conn, scope, registry, pack, {"todoist": ["def", "ghi"]}, replace=True)
     assert store.disable_pack(world.conn, scope, pack.id)
     assert not store.disable_pack(world.conn, scope, pack.id)
     rows = [(json.loads(s), json.loads(p)) for s, p in events()]

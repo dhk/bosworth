@@ -308,6 +308,26 @@ def test_pack_commands(db, tenant, capsys):
         == "agent-coordination\ttodoist\tabc123"
     )
     disable = ("disable-pack", "--tenant", tenant, "--pack", "agent-coordination")
+    # a second --allow adds to the list; --replace starts over and names what it drops
+    code, out, _ = run(db, capsys, *args, "--allow", "github=dhk/bosworth")
+    assert code == 0 and out.splitlines() == [
+        "pack agent-coordination enabled",
+        "no allowlist values for: drive (they can read nothing)",
+    ]
+    assert run(db, capsys, "list-packs", "--tenant", tenant)[1].splitlines() == [
+        "agent-coordination\tgithub\tdhk/bosworth",
+        "agent-coordination\ttodoist\tabc123",
+    ]
+    code, out, _ = run(db, capsys, *args, "--replace", "--allow", "todoist=def456")
+    assert code == 0 and out.splitlines() == [
+        "pack agent-coordination enabled",
+        "removed from the allowlist: github=dhk/bosworth, todoist=abc123",
+        "no allowlist values for: drive, github (they can read nothing)",
+    ]
+    assert (
+        run(db, capsys, "list-packs", "--tenant", tenant)[1]
+        == "agent-coordination\ttodoist\tdef456"
+    )
     assert run(db, capsys, *disable)[:2] == (0, "pack disabled")
     code, _, err = run(db, capsys, *disable)
     assert code == 1 and "not enabled" in err

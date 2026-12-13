@@ -13,9 +13,10 @@ file (mode 0600) if needed; every other command needs an existing, migrated data
 Sources (PR 4): ``connect`` reads the credential from standard input (never from an
 argument, which would show in the process list and shell history) and seals it with
 the vault key from ``--vault-key``, ``BOSWORTH_VAULT_KEY_FILE`` or
-``$CREDENTIALS_DIRECTORY/bosworth-vault-key``. ``enable-pack`` sets the tenant's
+``$CREDENTIALS_DIRECTORY/bosworth-vault-key``. ``enable-pack`` adds to the tenant's
 allowlist for a work pack, one ``--allow actor=value`` per project, folder or
-repository.
+repository; values already stored stay. ``--replace`` makes the allowlist exactly the
+values given and prints the ones it removed.
 
 Backups (PR 5): ``backup`` seals a snapshot into ``--to`` (default
 ``$BOSWORTH_BACKUP_DIR``, else ``backups`` beside the database) and keeps the newest
@@ -117,6 +118,11 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         default=[],
         metavar="ACTOR=VALUE",
         help="allowed project, folder or repository; repeat",
+    )
+    p.add_argument(
+        "--replace",
+        action="store_true",
+        help="make the allowlist exactly these values instead of adding to it",
     )
 
     p = cmds.add_parser("disable-pack", help="disable a work pack for a tenant")
@@ -472,9 +478,12 @@ def _dispatch(
                 return _fail("that pack is not enabled")
             print("pack disabled")
             return EXIT_OK
-        cleaned = connections.enable_pack(conn, scope, registry, pack, allow)
-        missing = [a for a in pack.actors if not cleaned.get(a)]
+        change = connections.enable_pack(conn, scope, registry, pack, allow, replace=args.replace)
+        missing = [a for a in pack.actors if not change.allowlist.get(a)]
         print(f"pack {pack.id} enabled")
+        if change.dropped:
+            gone = ", ".join(f"{a}={v}" for a, vs in change.dropped.items() for v in vs)
+            print(f"removed from the allowlist: {gone}")
         if missing:
             print(f"no allowlist values for: {', '.join(missing)} (they can read nothing)")
         return EXIT_OK
