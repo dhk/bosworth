@@ -8,6 +8,8 @@ does not know, a unit that runs as root or listens beyond localhost.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -121,3 +123,31 @@ def test_local_health_check_answers_on_the_loopback_address(runtime_env):
     app = create_app(load_settings(runtime_env))
     with TestClient(app, base_url="http://127.0.0.1:8471") as client:
         assert client.get("/healthz").status_code == 200
+
+
+def _runbook_blocks(marker: str) -> str:
+    text = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```sh\n(.*?)```", text, re.DOTALL)
+    (block,) = [b for b in blocks if marker in b]
+    return block
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+@pytest.mark.parametrize("marker", ["UPDATE STOPPED", "RESTORE STOPPED"])
+def test_runbook_block_stops_at_the_first_failed_step(shell, marker, tmp_path):
+    # `( set -e; ... ) || echo` silently ignores set -e, so run the real block with a
+    # sudo that always fails and check that nothing after the first failure happens.
+    if shutil.which(shell) is None:
+        pytest.skip(f"{shell} is not installed")
+    block = _runbook_blocks(marker).replace("cd /opt/bosworth", "cd .")
+    calls = tmp_path / "calls"
+    stubs = (
+        f'sudo() {{ echo "sudo $*" >> "{calls}"; return 1; }}\n'
+        f'curl() {{ echo curl >> "{calls}"; }}\n'
+    )
+    result = subprocess.run(
+        [shell, "-c", stubs + block], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert marker in result.stdout
+    recorded = calls.read_text().splitlines()
+    assert len(recorded) == 1, recorded

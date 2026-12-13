@@ -194,9 +194,12 @@ a change.
 
 The block runs in a subshell with `set -e`: if the backup, the pull or the install
 fails, it stops there and the running service is left alone.
+Keep the `[ $? -eq 0 ]` check on its own line: written as `( … ) || echo`, the shell
+ignores `set -e` inside the subshell and carries on past a failed step.
 
 ```sh
-( set -eu
+(
+  set -eu
   cd /opt/bosworth
   sudo git rev-parse --short HEAD > /tmp/bosworth-previous  # remember where you were
   sudo systemctl start bosworth-backup.service           # fresh backup first, or stop
@@ -207,7 +210,9 @@ fails, it stops there and the running service is left alone.
     --reinstall-package bosworth
   sudo systemctl restart bosworth
   curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8471/healthz; echo
-) || echo "UPDATE STOPPED at the step above: read its error before going on"
+  echo "now at $(sudo git rev-parse --short HEAD)"
+)
+[ $? -eq 0 ] || echo "UPDATE STOPPED at the step above: read its error before going on"
 ```
 
 The health check retries for up to ten seconds: the service counts as started as soon as
@@ -243,7 +248,8 @@ backup, `restored.db` already there) it stops before the service is touched, and
 later failure stops it before the next step.
 
 ```sh
-( set -eu
+(
+  set -eu
   A="sudo /opt/bosworth/deploy/bosworth-admin"
   B=$(sudo ls -1 /var/lib/bosworth/backups | grep -E '^bosworth-.*\.db\.enc$' | tail -1)
   test -n "$B"; echo "$B"
@@ -259,7 +265,8 @@ later failure stops it before the next step.
   sudo systemctl start bosworth
   curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8471/healthz; echo
   $A list-tenants
-) || echo "RESTORE STOPPED: read the error above before going on"
+)
+[ $? -eq 0 ] || echo "RESTORE STOPPED: read the error above before going on"
 ```
 
 If it stopped after `systemctl stop`, the old files are still in place or beside it as
