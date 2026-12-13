@@ -129,6 +129,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             ),
             scopes_json      TEXT NOT NULL,
             last_checked_at  TEXT,
+            check_claimed_at TEXT,
             last_ok_at       TEXT,
             expires_at       TEXT,
             created_at       TEXT NOT NULL,

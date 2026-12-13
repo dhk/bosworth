@@ -191,8 +191,17 @@ class _Check:
             self.add(f"{where} is not a valid regular expression ({exc})")
             return re.compile("(?!)")
 
+    def items(self, value: Any, where: str) -> list[Any]:
+        """A list field that may be left out; anything else is reported, not iterated."""
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            self.add(f"{where} must be a list")
+            return []
+        return value
+
     def choice(self, value: Any, where: str, allowed: frozenset[str]) -> str:
-        if value not in allowed:
+        if not isinstance(value, str) or value not in allowed:
             self.add(f"{where} must be one of: {', '.join(sorted(allowed))}")
             return ""
         return value
@@ -293,7 +302,7 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
 
     rec = c.mapping(top.get("recognises", {}), "recognises", set(), {"identifiers", "links"})
     identifiers: list[IdentifierRule] = []
-    for i, rule in enumerate(rec.get("identifiers", []) or []):
+    for i, rule in enumerate(c.items(rec.get("identifiers"), "recognises.identifiers")):
         where = f"recognises.identifiers[{i}]"
         body = c.mapping(rule, where, {"name", "pattern", "object"}, set())
         identifiers.append(
@@ -304,7 +313,7 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
             )
         )
     links: list[LinkRule] = []
-    for i, rule in enumerate(rec.get("links", []) or []):
+    for i, rule in enumerate(c.items(rec.get("links"), "recognises.links")):
         where = f"recognises.links[{i}]"
         body = c.mapping(rule, where, {"host", "path", "object"}, set())
         host = body.get("host")
@@ -352,7 +361,7 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
             links_out[obj] = c.names(fields, f"links_out.{key}")
 
     interventions: list[InterventionRule] = []
-    for i, rule in enumerate(top.get("interventions", []) or []):
+    for i, rule in enumerate(c.items(top.get("interventions"), "interventions")):
         where = f"interventions[{i}]"
         body = c.mapping(rule, where, {"kind", "object", "when", "evidence"}, set())
         obj = known_object(body.get("object"), f"{where}.object")

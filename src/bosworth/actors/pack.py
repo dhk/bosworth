@@ -69,7 +69,7 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
     pack_id = c.name(top.get("id"), "id", PACK_ID)
     actors = c.names(top.get("actors"), "actors")
     identifiers: list[PackIdentifier] = []
-    for i, rule in enumerate(top.get("identifiers", []) or []):
+    for i, rule in enumerate(c.items(top.get("identifiers"), "identifiers")):
         where = f"identifiers[{i}]"
         body = c.mapping(rule, where, {"kind", "pattern"}, set())
         identifiers.append(
@@ -78,10 +78,7 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
                 c.regex(body.get("pattern"), f"{where}.pattern"),
             )
         )
-    titles_raw = top.get("title_patterns", []) or []
-    if not isinstance(titles_raw, list):
-        c.add("title_patterns must be a list")
-        titles_raw = []
+    titles_raw = c.items(top.get("title_patterns"), "title_patterns")
     titles = tuple(c.regex(p, f"title_patterns[{i}]") for i, p in enumerate(titles_raw))
     pack = WorkPack(
         id=pack_id,

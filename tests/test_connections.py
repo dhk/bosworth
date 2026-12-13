@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime, timedelta
 
@@ -96,12 +97,19 @@ def test_record_check_updates_and_journals_changes(world, vault, registry):
     connection, _ = connect(world, vault, registry, world.tenant_a)
     scope = world.authorize(ALICE, world.tenant_a, CONNECTIONS_READ)
     before = world.conn.execute("SELECT count(*) FROM journal_events").fetchone()[0]
+    rev = store.credential_revision(world.conn, scope, connection.connection_id)
     updated = store.record_check(
-        world.conn, scope, connection.connection_id, CheckResult("ok", account_boundary="acct_9")
+        world.conn,
+        scope,
+        connection.connection_id,
+        CheckResult("ok", account_boundary="acct_9"),
+        credential_revision=rev,
     )
     assert updated.status == "ok" and updated.account_boundary == "acct_9"
     assert updated.last_ok_at == updated.last_checked_at
-    store.record_check(world.conn, scope, connection.connection_id, CheckResult("ok"))
+    store.record_check(
+        world.conn, scope, connection.connection_id, CheckResult("ok"), credential_revision=rev
+    )
     after = world.conn.execute("SELECT count(*) FROM journal_events").fetchone()[0]
     assert after == before + 1  # only the change is journalled
 
@@ -168,3 +176,104 @@ def test_enable_pack_replaces_the_previous_allowlist(world, registry):
     assert store.disable_pack(world.conn, admin, "agent-coordination")
     assert store.enabled_packs(world.conn, scope) == {}
     assert world.conn.execute("SELECT count(*) FROM pack_allowlist").fetchone()[0] == 0
+
+
+# --- Copilot round on PR 17 -----------------------------------------------------------
+
+
+def _check(world, connection, result, rev):
+    scope = world.authorize(ALICE, world.tenant_a, CONNECTIONS_READ)
+    return store.record_check(
+        world.conn, scope, connection.connection_id, result, credential_revision=rev
+    )
+
+
+def test_check_result_for_a_replaced_credential_is_discarded(world, vault, registry):
+    connection, _ = connect(world, vault, registry, world.tenant_a, value="old")
+    scope = world.authorize(ALICE, world.tenant_a, CONNECTIONS_READ)
+    old_rev = store.credential_revision(world.conn, scope, connection.connection_id)
+    # A reconnect lands while the check of the old credential is in flight.
+    connect(world, vault, registry, world.tenant_a, value="new")
+    after = _check(world, connection, CheckResult("ok", account_boundary="acct_old"), old_rev)
+    assert after.status == "unchecked" and after.last_checked_at is None
+    assert after.account_boundary != "acct_old"
+    new_rev = store.credential_revision(world.conn, scope, connection.connection_id)
+    assert new_rev != old_rev
+    assert _check(world, connection, CheckResult("ok"), new_rev).status == "ok"
+
+
+def test_reconnect_forgets_what_was_learned_about_the_old_credential(world, vault, registry):
+    connection, _ = connect(world, vault, registry, world.tenant_a)
+    scope = world.authorize(ALICE, world.tenant_a, CONNECTIONS_READ)
+    rev = store.credential_revision(world.conn, scope, connection.connection_id)
+    _check(
+        world,
+        connection,
+        CheckResult(
+            "ok", account_boundary="acct_9", scopes=("x",), expires_at="2027-01-01T00:00:00Z"
+        ),
+        rev,
+    )
+    replaced, was_replaced = connect(world, vault, registry, world.tenant_a, value="tok-2")
+    assert was_replaced
+    assert replaced.status == "unchecked"
+    assert replaced.last_checked_at is None and replaced.last_ok_at is None
+    assert replaced.expires_at is None
+    assert replaced.account_boundary == store.UNVERIFIED_ACCOUNT
+    assert replaced.scopes == registry.actor("todoist").manifest.credential.scopes
+    claim = world.conn.execute(
+        "SELECT check_claimed_at FROM connections WHERE connection_id = ?",
+        (connection.connection_id,),
+    ).fetchone()[0]
+    assert claim is None
+
+
+def test_failed_check_keeps_the_known_expiry(world, vault, registry):
+    connection, _ = connect(world, vault, registry, world.tenant_a)
+    scope = world.authorize(ALICE, world.tenant_a, CONNECTIONS_READ)
+    rev = store.credential_revision(world.conn, scope, connection.connection_id)
+    expiry = "2026-12-01T00:00:00Z"
+    _check(world, connection, CheckResult("ok", expires_at=expiry), rev)
+    assert _check(world, connection, CheckResult("unreachable"), rev).expires_at == expiry
+    assert _check(world, connection, CheckResult("unauthorized"), rev).expires_at == expiry
+    # A successful check is authoritative: no expiry means the credential has none.
+    assert _check(world, connection, CheckResult("ok"), rev).expires_at is None
+
+
+def test_only_one_caller_claims_a_check(world, vault, registry):
+    connection, _ = connect(world, vault, registry, world.tenant_a)
+    scope = world.authorize(ALICE, world.tenant_a, CONNECTIONS_READ)
+    now = datetime.now(UTC)
+    claim = dict(now=now, interval=timedelta(minutes=5))
+    assert store.claim_check(world.conn, scope, connection.connection_id, **claim)
+    assert not store.claim_check(world.conn, scope, connection.connection_id, **claim)
+    # After the claim ages out (say the claimant died), another caller may check.
+    later = dict(now=now + timedelta(minutes=6), interval=timedelta(minutes=5))
+    assert store.claim_check(world.conn, scope, connection.connection_id, **later)
+    # A recorded check clears the claim and makes the connection fresh.
+    rev = store.credential_revision(world.conn, scope, connection.connection_id)
+    _check(world, connection, CheckResult("ok"), rev)
+    assert not store.claim_check(world.conn, scope, connection.connection_id, **claim)
+
+
+def test_pack_changes_are_journalled(world, registry):
+    scope = world.admin(world.tenant_a)
+    pack = registry.pack("agent-coordination")
+
+    def events():
+        return world.conn.execute(
+            "SELECT e.summary_json, p.payload_json FROM journal_events e"
+            " JOIN journal_payloads p USING (event_id)"
+            " WHERE e.type = 'pack_changed' ORDER BY e.rowid"
+        ).fetchall()
+
+    store.enable_pack(world.conn, scope, registry, pack, {"todoist": ["abc"]})
+    store.enable_pack(world.conn, scope, registry, pack, {"todoist": ["def", "ghi"]})
+    assert store.disable_pack(world.conn, scope, pack.id)
+    assert not store.disable_pack(world.conn, scope, pack.id)
+    rows = [(json.loads(s), json.loads(p)) for s, p in events()]
+    assert [s["change"] for s, _ in rows] == ["enabled", "enabled", "disabled"]
+    assert [s["was_enabled"] for s, _ in rows] == [False, True, True]
+    assert rows[1][0]["before"] == {"todoist": 1} and rows[1][0]["after"] == {"todoist": 2}
+    assert rows[1][1] == {"before": {"todoist": ["abc"]}, "after": {"todoist": ["def", "ghi"]}}
+    assert rows[2][1] == {"before": {"todoist": ["def", "ghi"]}, "after": {}}

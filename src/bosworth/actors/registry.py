@@ -77,9 +77,11 @@ def _check_adapter(manifest: ActorManifest, adapter: object) -> list[str]:
     if getattr(adapter, "actor_id", None) != manifest.id:
         problems.append("adapter actor_id does not match its manifest")
     methods = adapter_methods(adapter)
-    for op in sorted(manifest.operations):
-        if not methods.get(op):
+    for op in sorted(methods):
+        if op in manifest.operations and not methods[op]:
             problems.append(f"adapter lacks the declared operation {op}")
+        elif op not in manifest.operations and methods[op]:
+            problems.append(f"adapter implements {op}, which its manifest does not declare")
     hosts = getattr(adapter, "egress_hosts", None)
     if not isinstance(hosts, frozenset | set | tuple | list):
         problems.append("adapter must declare egress_hosts")

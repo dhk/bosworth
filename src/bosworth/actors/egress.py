@@ -193,8 +193,10 @@ class EgressClient:
             except httpx.HTTPError:
                 raise EgressFailed("network") from None
             attempt += 1
-            backoff = min(MAX_BACKOFF_SECONDS, 0.5 * 2**attempt) * (0.5 + random.random() / 2)  # noqa: S311
-            wait = backoff if wait is None else min(wait, MAX_BACKOFF_SECONDS)
+            if wait is None:
+                # Our own backoff is capped; a source's Retry-After is honoured as given,
+                # and a wait that cannot fit before the deadline ends the request.
+                wait = min(MAX_BACKOFF_SECONDS, 0.5 * 2**attempt) * (0.5 + random.random() / 2)  # noqa: S311
             if self._clock() + wait >= self._deadline:
                 raise EgressFailed("rate_limited" if status == 429 else "unavailable")
             self._sleep(wait)
@@ -208,8 +210,13 @@ class EgressClient:
     ) -> EgressResponse:
         return self.request("GET", url, headers=headers, params=params)
 
-    @staticmethod
-    def _read_capped(response: httpx.Response) -> bytes:
+    def _read_capped(self, response: httpx.Response) -> bytes:
+        """Read the body within the size cap and the call's deadline.
+
+        httpx's read timeout bounds each wait for data, and is set to at most the time
+        left; the deadline is also checked after every chunk, so a source that trickles
+        data cannot hold the call past it.
+        """
         declared = response.headers.get("content-length")
         if declared and declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
             raise EgressFailed("too_large")
@@ -218,4 +225,6 @@ class EgressClient:
             body += chunk
             if len(body) > MAX_RESPONSE_BYTES:
                 raise EgressFailed("too_large")
+            if self._clock() >= self._deadline:
+                raise EgressFailed("deadline")
         return bytes(body)

@@ -164,10 +164,18 @@ def connect_source(
                 "DELETE FROM credentials WHERE tenant_id = ? AND connection_id = ?",
                 (scope.tenant_id, connection_id),
             )
+            # Nothing learned about the old credential applies to the new one.
             conn.execute(
-                "UPDATE connections SET status = 'unchecked', expires_at = NULL"
+                "UPDATE connections SET status = 'unchecked', expires_at = NULL,"
+                " last_checked_at = NULL, check_claimed_at = NULL, last_ok_at = NULL,"
+                " account_boundary = ?, scopes_json = ?"
                 " WHERE tenant_id = ? AND connection_id = ?",
-                (scope.tenant_id, connection_id),
+                (
+                    UNVERIFIED_ACCOUNT,
+                    json.dumps(list(actor.manifest.credential.scopes)),
+                    scope.tenant_id,
+                    connection_id,
+                ),
             )
         ciphertext, nonce = vault.seal(
             secret, tenant_id=scope.tenant_id, connection_id=connection_id
@@ -280,26 +288,91 @@ def open_credential(
     )
 
 
+def _revision(conn: sqlite3.Connection, scope: TenantScope, connection_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT nonce FROM credentials WHERE tenant_id = ? AND connection_id = ?",
+        (scope.tenant_id, connection_id),
+    ).fetchone()
+    return bytes(row["nonce"]).hex() if row else None
+
+
+def credential_revision(
+    conn: sqlite3.Connection, scope: TenantScope, connection_id: str
+) -> str | None:
+    """An opaque marker that changes whenever the credential is replaced.
+
+    It is the seal's random nonce, which is new on every connect. Not secret.
+    """
+    _require(scope, CREDENTIAL_OPERATIONS)
+    return _revision(conn, scope, connection_id)
+
+
+def claim_check(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    connection_id: str,
+    *,
+    now: datetime,
+    interval: timedelta,
+) -> bool:
+    """Atomically claim the right to check a connection now.
+
+    True for exactly one caller while the last check (and any claim) is older than
+    ``interval``, so concurrent tool calls start at most one live check.
+    """
+    _require(scope, CREDENTIAL_OPERATIONS)
+    stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff = (now - interval).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with transaction(conn):
+        cur = conn.execute(
+            "UPDATE connections SET check_claimed_at = ?"
+            " WHERE tenant_id = ? AND connection_id = ? AND revoked_at IS NULL"
+            " AND (last_checked_at IS NULL OR last_checked_at <= ?)"
+            " AND (check_claimed_at IS NULL OR check_claimed_at <= ?)",
+            (stamp, scope.tenant_id, connection_id, cutoff, cutoff),
+        )
+    return cur.rowcount == 1
+
+
 def record_check(
     conn: sqlite3.Connection,
     scope: TenantScope,
     connection_id: str,
     result: CheckResult,
+    *,
+    credential_revision: str | None,
 ) -> Connection | None:
-    """Store a check's outcome; journal the change when the status moves."""
+    """Store a check's outcome; journal the change when the status moves.
+
+    ``credential_revision`` is what :func:`credential_revision` returned before the
+    check ran. If the credential has been replaced since, the result belongs to the
+    old one and is discarded, so a reconnect is never marked by a stale check.
+    """
     _require(scope, CREDENTIAL_OPERATIONS)
     now = utc_now()
     with transaction(conn):
         before = get_connection(conn, scope, connection_id)
         if before is None or before.revoked_at is not None:
             return None
+        if _revision(conn, scope, connection_id) != credential_revision:
+            conn.execute(
+                "UPDATE connections SET check_claimed_at = NULL"
+                " WHERE tenant_id = ? AND connection_id = ?",
+                (scope.tenant_id, connection_id),
+            )
+            return get_connection(conn, scope, connection_id)
+        # A failed check that learns no expiry keeps the one already known.
+        expires_at = result.expires_at
+        if expires_at is None and result.outcome != "ok":
+            expires_at = before.expires_at
         account = before.account_boundary
         if result.account_boundary:
             account = result.account_boundary.strip()[:MAX_ACCOUNT_BOUNDARY] or account
         scopes = list(result.scopes) if result.scopes else list(before.scopes)
         conn.execute(
             "UPDATE connections SET status = ?, account_boundary = ?, scopes_json = ?,"
-            " last_checked_at = ?, last_ok_at = CASE WHEN ? = 'ok' THEN ? ELSE last_ok_at END,"
+            " last_checked_at = ?, check_claimed_at = NULL,"
+            " last_ok_at = CASE WHEN ? = 'ok' THEN ? ELSE last_ok_at END,"
             " expires_at = ? WHERE tenant_id = ? AND connection_id = ?",
             (
                 result.outcome,
@@ -308,7 +381,7 @@ def record_check(
                 now,
                 result.outcome,
                 now,
-                result.expires_at,
+                expires_at,
                 scope.tenant_id,
                 connection_id,
             ),
@@ -359,6 +432,7 @@ def enable_pack(
                 )
         cleaned[actor_id] = unique
     with transaction(conn):
+        before = _pack_allowlist(conn, scope, pack.id)
         conn.execute(
             "DELETE FROM pack_enablements WHERE tenant_id = ? AND pack_id = ?",
             (scope.tenant_id, pack.id),
@@ -376,16 +450,71 @@ def enable_pack(
                 for value in values
             ],
         )
+        _journal_pack(conn, scope, pack.id, "enabled", before, cleaned)
     return cleaned
 
 
 def disable_pack(conn: sqlite3.Connection, scope: TenantScope, pack_id: str) -> bool:
     _require(scope, WRITE_OPERATIONS)
-    cur = conn.execute(
-        "DELETE FROM pack_enablements WHERE tenant_id = ? AND pack_id = ?",
+    with transaction(conn):
+        before = _pack_allowlist(conn, scope, pack_id)
+        cur = conn.execute(
+            "DELETE FROM pack_enablements WHERE tenant_id = ? AND pack_id = ?",
+            (scope.tenant_id, pack_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        _journal_pack(conn, scope, pack_id, "disabled", before, {})
+    return True
+
+
+def _pack_allowlist(
+    conn: sqlite3.Connection, scope: TenantScope, pack_id: str
+) -> dict[str, tuple[str, ...]] | None:
+    """The pack's current allowlist, or ``None`` if it is not enabled."""
+    if not conn.execute(
+        "SELECT 1 FROM pack_enablements WHERE tenant_id = ? AND pack_id = ?",
         (scope.tenant_id, pack_id),
+    ).fetchone():
+        return None
+    grouped: dict[str, list[str]] = {}
+    for r in conn.execute(
+        "SELECT actor_id, value FROM pack_allowlist WHERE tenant_id = ? AND pack_id = ?"
+        " ORDER BY actor_id, value",
+        (scope.tenant_id, pack_id),
+    ):
+        grouped.setdefault(r["actor_id"], []).append(r["value"])
+    return {k: tuple(v) for k, v in grouped.items()}
+
+
+def _journal_pack(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    pack_id: str,
+    change: str,
+    before: Mapping[str, tuple[str, ...]] | None,
+    after: Mapping[str, tuple[str, ...]],
+) -> None:
+    """Record an access-boundary change: counts in the summary, values in the payload."""
+    journal.append_event(
+        conn,
+        scope,
+        event_type="pack_changed",
+        subject_ref=f"pack:{pack_id}",
+        basis=f"pack:{uuid.uuid4().hex}",
+        summary={
+            "pack": pack_id,
+            "change": change,
+            "was_enabled": before is not None,
+            "before": {k: len(v) for k, v in sorted((before or {}).items())},
+            "after": {k: len(v) for k, v in sorted(after.items())},
+        },
+        actor=_actor_label(scope),
+        payload={
+            "before": {k: list(v) for k, v in sorted((before or {}).items())},
+            "after": {k: sorted(v) for k, v in sorted(after.items())},
+        },
     )
-    return cur.rowcount > 0
 
 
 def enabled_packs(

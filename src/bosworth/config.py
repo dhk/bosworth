@@ -187,8 +187,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     db_path = source.get("BOSWORTH_DB_PATH", "").strip() or None
     if production and db_path is None:
         problems.append("BOSWORTH_DB_PATH is required in production")
-    if db_path is not None and db_path != ":memory:" and not db_path.startswith("/"):
-        problems.append("BOSWORTH_DB_PATH must be an absolute path")
+    if db_path is not None and not db_path.startswith("/"):
+        # ``:memory:`` is refused too: each tool call opens its own connection, so an
+        # in-memory database would be empty on every call.
+        problems.append("BOSWORTH_DB_PATH must be an absolute path to a database file")
 
     vault_key_file = source.get("BOSWORTH_VAULT_KEY_FILE", "").strip() or None
     credentials_dir = source.get("CREDENTIALS_DIRECTORY", "").strip()

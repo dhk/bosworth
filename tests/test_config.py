@@ -199,3 +199,9 @@ def test_rate_limit_default_and_override(good_env):
 def test_bad_rate_limit_refused(good_env, value):
     good_env["BOSWORTH_RATE_LIMIT_PER_MINUTE"] = value
     assert any(p.startswith("BOSWORTH_RATE_LIMIT_PER_MINUTE") for p in problems_for(good_env))
+
+
+@pytest.mark.parametrize("path", [":memory:", "bosworth.db", "./data/b.db"])
+def test_database_must_be_an_absolute_file_path(good_env, path):
+    good_env["BOSWORTH_DB_PATH"] = path
+    assert any("BOSWORTH_DB_PATH must be an absolute path" in p for p in problems_for(good_env))

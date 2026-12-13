@@ -177,3 +177,71 @@ def test_adapter_for_the_wrong_actor_stops_startup():
     adapter = FakeAdapter("github", frozenset({"api.todoist.com"}))
     with pytest.raises(ManifestError, match="actor_id does not match"):
         load_registry(adapters={"todoist": adapter})
+
+
+def test_adapter_implementing_an_undeclared_operation_stops_startup(tmp_path):
+    root = _copy_root(tmp_path)
+    path = root / "actors" / "todoist.yaml"
+    data = yaml.safe_load(path.read_text())
+    data["operations"] = ["check"]
+    del data["search"]
+    path.write_text(yaml.safe_dump(data))
+    adapters = {"todoist": FakeAdapter("todoist", frozenset({"api.todoist.com"}))}
+    with pytest.raises(ManifestError) as exc:
+        load_registry(root, adapters=adapters)
+    text = " ".join(exc.value.problems)
+    assert "implements fetch, which its manifest does not declare" in text
+    assert "implements search, which its manifest does not declare" in text
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("credential", "type"), ["test"]),
+        (("credential", "type"), {"a": 1}),
+        (("capabilities", 0, "risk"), ["low"]),
+        (("capabilities", 0, "approval"), {"none": 1}),
+    ],
+)
+def test_non_text_choice_is_reported_not_raised(path, value):
+    data = todoist()
+    target = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    assert any(f"{path[-1]} must be one of" in p for p in problems(data))
+
+
+@pytest.mark.parametrize(
+    ("where", "value"),
+    [
+        (("recognises", "identifiers"), 1),
+        (("recognises", "identifiers"), {}),
+        (("recognises", "links"), "x"),
+        (("interventions",), {"a": 1}),
+    ],
+)
+def test_collection_fields_must_be_lists(where, value):
+    data = todoist()
+    target = data
+    for key in where[:-1]:
+        target = target[key]
+    target[where[-1]] = value
+    assert f"{'.'.join(where)} must be a list" in problems(data)
+
+
+@pytest.mark.parametrize("value", [1, {}, "x"])
+def test_pack_identifiers_must_be_a_list(value):
+    pack = yaml.safe_load((MANIFEST_ROOT / "packs" / "agent-coordination.yaml").read_text())
+    pack["identifiers"] = value
+    with pytest.raises(ManifestError) as exc:
+        parse_pack(pack)
+    assert "identifiers must be a list" in exc.value.problems
+
+
+def test_pack_identifier_kind_must_be_text():
+    pack = yaml.safe_load((MANIFEST_ROOT / "packs" / "agent-coordination.yaml").read_text())
+    pack["identifiers"][0]["kind"] = ["request_uuid"]
+    with pytest.raises(ManifestError) as exc:
+        parse_pack(pack)
+    assert any("identifiers[0].kind" in p for p in exc.value.problems)

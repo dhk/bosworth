@@ -189,6 +189,9 @@ def run_check(
     adapter = actor.adapter
     if adapter is None:
         return connection
+    # Read before the check: if a reconnect lands meanwhile, record_check sees a
+    # different revision and discards this result.
+    revision = store.credential_revision(conn, scope, connection.connection_id)
     with adapter_context(conn, scope, services, actor, connection, allowlist, deadline) as ctx:
         if ctx is None:
             result = CheckResult("unauthorized")
@@ -202,7 +205,9 @@ def run_check(
             except Exception:
                 log.exception("%s check failed", actor.id)
                 result = CheckResult("unreachable")
-    updated = store.record_check(conn, scope, connection.connection_id, result)
+    updated = store.record_check(
+        conn, scope, connection.connection_id, result, credential_revision=revision
+    )
     return updated or connection
 
 
@@ -265,6 +270,15 @@ def connection_status(
             and _stale(connection, now)
             and services.monotonic() < deadline
         ):
+            if not store.claim_check(
+                conn, scope, connection.connection_id, now=now, interval=CHECK_INTERVAL
+            ):
+                # Another call is checking it, or just did: report what is stored.
+                connection = (
+                    store.get_connection(conn, scope, connection.connection_id) or connection
+                )
+                entries.append(_connection_entry(connection, actor, now))
+                continue
             connection = run_check(
                 conn,
                 scope,

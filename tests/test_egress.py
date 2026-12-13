@@ -159,3 +159,43 @@ def test_rate_limited_requests_are_not_sent():
         with pytest.raises(EgressFailed, match="rate_limited"):
             http.get(f"https://{HOST}/b")
     assert len(calls) == 1
+
+
+def test_retry_after_longer_than_our_backoff_is_honoured():
+    clock = Clock()
+    answers = iter([httpx.Response(429, headers={"retry-after": "12"}), httpx.Response(200)])
+    with client(lambda r: next(answers), clock) as http:
+        assert http.get(f"https://{HOST}/tasks").status_code == 200
+    assert clock.slept == [12.0]  # not cut to our own eight-second backoff cap
+
+
+def test_retry_after_past_the_deadline_is_not_retried_early():
+    clock = Clock()
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, headers={"retry-after": "60"})
+
+    with client(handler, clock) as http, pytest.raises(EgressFailed) as exc:
+        http.get(f"https://{HOST}/tasks")
+    assert exc.value.reason == "rate_limited"
+    assert len(calls) == 1 and clock.slept == []
+
+
+def test_deadline_holds_while_a_body_trickles_in():
+    clock = Clock()
+
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(10):
+                clock.now += 9.0  # each chunk arrives inside the read timeout
+                yield b"x"
+
+    def handler(request):
+        return httpx.Response(200, stream=Trickle())
+
+    with client(handler, clock) as http, pytest.raises(EgressFailed) as exc:
+        http.get(f"https://{HOST}/tasks")
+    assert exc.value.reason == "deadline"
+    assert clock.now - 1000.0 < 25.0 + 9.0  # stopped at the first chunk past the deadline

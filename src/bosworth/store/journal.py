@@ -47,6 +47,7 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "source_rate_limited",
         "membership_changed",
         "credential_rotated",
+        "pack_changed",
     }
 )
 ORIGINS: frozenset[str] = frozenset({"observed", "imported"})
