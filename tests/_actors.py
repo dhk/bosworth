@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 from starlette.testclient import TestClient
 
-from bosworth.actors.contract import AdapterContext, CheckResult
+from bosworth.actors.contract import AdapterContext, CheckResult, SearchResult
 from bosworth.actors.registry import MANIFEST_ROOT, Registry, load_registry
 from bosworth.app import create_app
 from bosworth.audit import MemoryAuditSink
@@ -91,15 +91,18 @@ class FakeAdapter:
             return CheckResult("unauthorized")
         return CheckResult("ok", account_boundary="acct_1", expires_at=self.expires_at)
 
-    def search(self, ctx: AdapterContext, query: str) -> list[str]:
-        return []
+    def search(self, ctx: AdapterContext, text: str, *, limit: int = 20) -> SearchResult:
+        return SearchResult(())
 
-    def fetch(self, ctx: AdapterContext, container: str, link: str | None = None) -> str:
-        ctx.require_in_pack(container, link=link)
+    def fetch(
+        self, ctx: AdapterContext, kind: str, native_id: str, *, link: str | None = None
+    ) -> str:
+        # Every fake object is its own container, so the pack check comes first.
+        ctx.require_in_pack(native_id, link=link)
         host = sorted(self.egress_hosts)[0]
-        ctx.http.get(f"https://{host}/objects/{container}")
-        self.fetched.append(container)
-        return container
+        ctx.http.get(f"https://{host}/objects/{native_id}")
+        self.fetched.append(native_id)
+        return native_id
 
 
 def fake_adapters(registry_root: Path = MANIFEST_ROOT, **options: object) -> dict[str, object]:

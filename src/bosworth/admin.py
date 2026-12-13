@@ -32,6 +32,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from bosworth.actors.manifest import ManifestError
 from bosworth.actors.registry import load_registry
@@ -147,6 +148,36 @@ class CommandRefused(Exception):
     def __init__(self, message: str, reason: str) -> None:
         super().__init__(message)
         self.reason = reason
+
+
+_PLACEHOLDER_MARKS = ("...", "\u2026", "<", ">")
+
+
+def _new_member(issuer: str, subject: str) -> tuple[str, str]:
+    """Check an ``add-member`` principal before it is stored.
+
+    Policy matches the token's ``iss`` and ``sub`` exactly, so a row holding a value
+    copied from a template (``user_...``) or a different issuer can never match and only
+    shows up later as ``deny not_permitted``. When ``BOSWORTH_ISSUER`` is set (the admin
+    wrapper loads the service environment) the issuer must be that one, and is stored in
+    exactly its configured form. ``revoke-member`` is not checked, so old rows can go.
+    """
+    for name, value in (("issuer", issuer), ("subject", subject)):
+        if any(mark in value for mark in _PLACEHOLDER_MARKS):
+            raise CommandRefused(
+                f"{name} {value!r} looks like a placeholder; use the full value", "placeholder"
+            )
+    parsed = urlsplit(issuer)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise CommandRefused("issuer must be a URL such as https://auth.example", "bad_issuer")
+    configured = os.environ.get("BOSWORTH_ISSUER", "").strip()
+    if configured:
+        if issuer.rstrip("/") != configured.rstrip("/"):
+            raise CommandRefused(
+                f"issuer is not this service's BOSWORTH_ISSUER ({configured})", "wrong_issuer"
+            )
+        issuer = configured
+    return issuer, subject
 
 
 def _fail(message: str, code: int = EXIT_FAILED) -> int:
@@ -450,9 +481,8 @@ def _dispatch(
 
     scope = operator_scope(tenant_id=args.tenant, operation=ADMIN_WRITE, audit=audit, actor=actor)
     if command == "add-member":
-        changed = repository.add_member(
-            conn, scope, issuer=args.issuer, subject=args.subject, role=args.role
-        )
+        issuer, subject = _new_member(args.issuer, args.subject)
+        changed = repository.add_member(conn, scope, issuer=issuer, subject=subject, role=args.role)
         print("member added" if changed else "already a member")
         return EXIT_OK
     if command == "revoke-member":
