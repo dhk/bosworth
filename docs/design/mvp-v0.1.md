@@ -199,7 +199,7 @@ Output:
 {
   "candidates": [
     { "work_id": "wrk_…", "title": "…", "match": "exact_identifier|source_link|title_text",
-      "evidence": [{ "source_ref_id": "src_…", "provider": "todoist", "url": "…", "matched_on": "request_uuid" }],
+      "evidence": [{ "source_ref_id": "src_…", "provider": "todoist", "kind": "task", "url": "…", "matched_on": "request_uuid", "matched_in": { "task": 1, "comment": 3 } }],
       "confidence": "verified|candidate" }
   ],
   "unregistered_hits": [ { "provider": "github", "url": "…", "matched_on": "request_uuid" } ],
@@ -378,6 +378,7 @@ PR 7 implements 11.1 on Todoist, with fake GitHub and Drive actors in the tests.
 - **Outages persist.** A read that fails in an outage is stored as `unavailable`, so the artifact stays `unknown`, and `if_stale` reads it again, until a good read. A deleted findings comment keeps its stage in the trail but no longer counts as findings, so `missing_deliverable` returns.
 - **Hops hold across refreshes.** An attached artifact reloads at hop 1 only if it carries one of the work's identifiers; anything only linked to reloads at hop 2 and is not expanded again.
 - **Registry tables** (migration 3): `artifact_versions`, `observations`, `source_status`, `trail_resolutions`, `relationships`, `relationship_evidence`, `routing_misses`, all tenant-scoped. Versions are keyed by a hash of what was extracted; the body is never stored. The current version is the one read last (a per-artifact read sequence, not the timestamp). Every write checks the artifact is the calling tenant's.
+- **Evidence, one entry per link** (after PR 7): a `find_work` candidate lists each object a link opens once. A Todoist comment has no link of its own and points at its task, so comments carrying the identifier count under that task's entry; `matched_in` counts the matches by kind (`task`, `comment`), and the entry names the task itself when it matched too. At most 10 entries.
 
 ### 11.2 Assembly
 
