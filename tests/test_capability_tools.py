@@ -91,7 +91,12 @@ def statuses(world, token, **args) -> list[dict]:
 
 def test_tools_are_listed_read_only(tw, issuer):
     tools = rpc(tw.client, issuer.token(), "tools/list")["result"]["tools"]
-    assert {t["name"] for t in tools} == {"list_capabilities", "get_connection_status"}
+    assert {t["name"] for t in tools} == {
+        "list_capabilities",
+        "get_connection_status",
+        "find_work",
+        "get_work_trail",
+    }
     for tool in tools:
         assert tool["annotations"] == {"readOnlyHint": True, "openWorldHint": True}
 

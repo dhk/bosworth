@@ -1,0 +1,1158 @@
+"""Find work and recover its trail from the connected sources (design §7.1, §7.2, §11.1).
+
+The resolver never names a provider. Everything it knows about a source comes from
+that actor's manifest (which identifiers and links it recognises, what it can search,
+which state fields it reports, which rules make an intervention) and from the work
+pack (which identifiers mark the work, and which titles mark a brief or its findings).
+A new actor joins by adding its manifest and adapter (AT-D13).
+
+Resolution is deterministic and bounded:
+
+1. **Seed** from the work item's request and response UUIDs.
+2. **Search** every connected actor whose manifest says it can search for them. A hit
+   counts only if the identifier is really in it; that is a verified link to the work.
+3. **Expand** links found in those hits: a link a manifest recognises is parsed to a
+   native ID and fetched from its own actor, inside the pack; anything else is never
+   fetched (AT-D11). At most 2 hops from the seed, 50 artifacts, 25 seconds.
+4. **Relate**: a shared identifier is ``mentions_identifier`` and a direct link is
+   ``links_to``, both ``verified``. Two artifacts of the same kind with near-identical
+   titles are ``duplicate_candidate``: ``candidate`` only, never merged, and
+   ``conflicting`` when they disagree on a state field one of their manifest's rules
+   decides on (AT-D2, AT-D4). A title match never attaches anything (AT-D1).
+5. **Current state** is the latest observation, ``fresh`` for 15 minutes. A failed
+   fetch keeps every earlier version and reports ``not_found``, ``inaccessible`` or
+   ``unknown`` (AT-D5).
+6. **Interventions** come from the manifests' rules over current state, plus
+   ``missing_deliverable`` (a brief with no findings), ``reconnect_source`` and
+   ``stale_source``. Each cites the observations it rests on.
+
+Bosworth only reads sources. Everything it writes is its own registry and journal,
+and writing the same thing twice is a no-op (AT-E4).
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import re
+import sqlite3
+from collections.abc import Iterable
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from urllib.parse import urlsplit
+
+from bosworth.actors.contract import (
+    AdapterContext,
+    OutsidePack,
+    SearchResult,
+    SourceError,
+    SourceObject,
+)
+from bosworth.actors.egress import EgressFailed
+from bosworth.actors.pack import StageRule, WorkPack
+from bosworth.actors.registry import Actor
+from bosworth.capabilities import (
+    CHECK_INTERVAL,
+    TOOL_DEADLINE_SECONDS,
+    Services,
+    adapter_context,
+    check_due,
+    run_check,
+)
+from bosworth.policy import TenantScope
+from bosworth.store import artifacts, repository
+from bosworth.store import connections as store
+from bosworth.store.connections import UNVERIFIED_ACCOUNT, Connection
+from bosworth.store.repository import SourceRef
+
+log = logging.getLogger(__name__)
+
+FRESH_FOR = timedelta(minutes=15)
+MAX_HOPS = 2
+MAX_ARTIFACTS = 50
+MAX_QUERY = 500
+MAX_LIMIT = 20
+DUPLICATE_RATIO = 0.9
+MAX_TITLE = 300
+UUID_KINDS = ("request_uuid", "response_uuid")
+STAGE_ORDER = ("brief", "research", "findings", "review", "coordination", "engineering", "delivery")
+REFRESH_MODES = frozenset({"if_stale", "always", "never"})
+_URL = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
+# Worst wins when one actor sees several outcomes in one call.
+_SEVERITY = {"ok": 0, "partial": 1, "rate_limited": 2, "failed": 3}
+
+
+def _now_iso(now: datetime) -> str:
+    return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _title(text: str) -> str:
+    return " ".join(text.split())[:MAX_TITLE]
+
+
+def _plain(value: object) -> object:
+    """A state value as JSON can hold it; anything else becomes text."""
+    if value is None or isinstance(value, str | bool | int | float):
+        return value
+    return str(value)
+
+
+# --- the sources, for one call --------------------------------------------------------
+
+
+class _Sources:
+    """The tenant's connected actors for one tool call: contexts, statuses, deadline."""
+
+    def __init__(self, conn: sqlite3.Connection, scope: TenantScope, services: Services) -> None:
+        self.conn = conn
+        self.scope = scope
+        self.services = services
+        self.deadline = services.monotonic() + TOOL_DEADLINE_SECONDS
+        self.allow = store.enabled_actors(conn, scope, services.registry)
+        found = (services.registry.pack(p) for p in store.enabled_packs(conn, scope))
+        self.packs: list[WorkPack] = [p for p in found if p is not None]
+        self.status: dict[str, str] = {}
+        self.connections: dict[str, Connection] = {}
+        self._contexts: dict[str, AdapterContext | None] = {}
+        self._stack = ExitStack()
+
+    def __enter__(self) -> _Sources:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stack.close()
+
+    def actors(self) -> list[Actor]:
+        found = (self.services.registry.actor(a) for a in sorted(self.allow))
+        return [a for a in found if a is not None]
+
+    def actor(self, actor_id: str) -> Actor | None:
+        return self.services.registry.actor(actor_id) if actor_id in self.allow else None
+
+    def time_left(self) -> bool:
+        return self.services.monotonic() < self.deadline
+
+    def mark(self, actor_id: str, status: str) -> None:
+        current = self.status.get(actor_id, "ok")
+        if current not in _SEVERITY:
+            return  # not_configured, needs_reauth or unavailable already says it
+        if _SEVERITY.get(status, 3) > _SEVERITY[current]:
+            self.status[actor_id] = status
+
+    def static_status(self, actor: Actor) -> str:
+        """The actor's status without calling it: for actors this call did not touch."""
+        if actor.id in self.status:
+            return self.status[actor.id]
+        if actor.adapter is None:
+            return "unavailable"
+        connection = store.active_connection(self.conn, self.scope, actor.id)
+        if connection is None:
+            return "not_configured"
+        visible = connection.visible_status(self.services.now())
+        if visible in ("expired", "revoked") or connection.status == "unauthorized":
+            return "needs_reauth"
+        return "ok" if connection.status == "ok" else "failed"
+
+    def owner(self, actor_id: str) -> str | None:
+        """The owner's account in that source, once a check has learned it."""
+        connection = self.connections.get(actor_id) or store.active_connection(
+            self.conn, self.scope, actor_id
+        )
+        if connection is None or connection.account_boundary == UNVERIFIED_ACCOUNT:
+            return None
+        return connection.account_boundary
+
+    def account(self, actor_id: str) -> str:
+        connection = self.connections.get(actor_id) or store.active_connection(
+            self.conn, self.scope, actor_id
+        )
+        return connection.account_boundary if connection else UNVERIFIED_ACCOUNT
+
+    def context(self, actor: Actor) -> AdapterContext | None:
+        if actor.id not in self._contexts:
+            self._contexts[actor.id] = self._open(actor)
+        return self._contexts[actor.id]
+
+    def _open(self, actor: Actor) -> AdapterContext | None:
+        if actor.adapter is None:
+            self.status[actor.id] = "unavailable"
+            return None
+        connection = store.active_connection(self.conn, self.scope, actor.id)
+        if connection is None:
+            self.status[actor.id] = "not_configured"
+            return None
+        allow = self.allow.get(actor.id, frozenset())
+        now = self.services.now()
+        if (
+            check_due(connection, now)
+            and self.time_left()
+            and store.claim_check(
+                self.conn, self.scope, connection.connection_id, now=now, interval=CHECK_INTERVAL
+            )
+        ):
+            # Learn the account (the owner, for manifest rules) and whether the
+            # credential still works before reading anything with it.
+            connection = run_check(
+                self.conn, self.scope, self.services, actor, connection, allow, self.deadline
+            )
+        visible = connection.visible_status(self.services.now())
+        if visible in ("expired", "revoked") or connection.status == "unauthorized":
+            self.status[actor.id] = "needs_reauth"
+            return None
+        self.connections[actor.id] = connection
+        context = self._stack.enter_context(
+            adapter_context(
+                self.conn, self.scope, self.services, actor, connection, allow, self.deadline
+            )
+        )
+        if context is None:
+            self.status[actor.id] = "needs_reauth"
+            return None
+        self.status.setdefault(actor.id, "ok")
+        return context
+
+    def search(self, actor: Actor, text: str) -> tuple[SourceObject, ...]:
+        manifest_search = actor.manifest.search
+        context = self.context(actor)
+        if context is None or manifest_search is None:
+            return ()
+        if not self.time_left():
+            self.mark(actor.id, "failed")
+            return ()
+        try:
+            result = actor.adapter.search(  # type: ignore[union-attr]
+                context, text, limit=manifest_search.max_results
+            )
+        except EgressFailed as exc:
+            self.mark(actor.id, "rate_limited" if exc.reason == "rate_limited" else "failed")
+            return ()
+        except SourceError as exc:
+            if exc.reason == "unauthorized":
+                self.status[actor.id] = "needs_reauth"
+            else:
+                self.mark(actor.id, "failed")
+            return ()
+        except Exception:
+            log.exception("%s search failed", actor.id)
+            self.mark(actor.id, "failed")
+            return ()
+        if not isinstance(result, SearchResult):
+            self.mark(actor.id, "failed")
+            return ()
+        if result.partial:
+            self.mark(actor.id, "partial")
+        return tuple(
+            o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
+        )
+
+    def fetch(
+        self, actor: Actor, kind: str, native_id: str, link: str | None
+    ) -> SourceObject | str:
+        """The object, or why not: ``not_found``, ``inaccessible``, ``outside_pack``,
+        ``not_connected`` or ``failed``."""
+        if "fetch" not in actor.manifest.operations:
+            return "not_connected"
+        context = self.context(actor)
+        if context is None:
+            return "not_connected"
+        if not self.time_left():
+            self.mark(actor.id, "failed")
+            return "failed"
+        try:
+            found = actor.adapter.fetch(context, kind, native_id, link=link)  # type: ignore[union-attr]
+        except OutsidePack:
+            return "outside_pack"
+        except SourceError as exc:
+            if exc.reason == "not_found":
+                return "not_found"
+            if exc.reason == "unauthorized":
+                return "inaccessible"
+            self.mark(actor.id, "failed")
+            return "failed"
+        except EgressFailed as exc:
+            self.mark(actor.id, "rate_limited" if exc.reason == "rate_limited" else "failed")
+            return "failed"
+        except Exception:
+            log.exception("%s fetch failed", actor.id)
+            self.mark(actor.id, "failed")
+            return "failed"
+        if (
+            not isinstance(found, SourceObject)
+            or found.actor_id != actor.id
+            or found.native_id != native_id
+        ):
+            self.mark(actor.id, "failed")
+            return "failed"
+        return found
+
+
+# --- routing ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LinkTarget:
+    actor_id: str
+    kind: str
+    native_id: str | None
+    url: str
+
+
+@dataclass(slots=True)
+class Route:
+    """What a query is, by the manifests and packs (design §7.1, routing)."""
+
+    uuids: list[str] = field(default_factory=list)
+    links: list[LinkTarget] = field(default_factory=list)
+    native: list[tuple[str, str, str]] = field(default_factory=list)  # actor, kind, value
+    free_text: str | None = None
+    patterns: list[str] = field(default_factory=list)
+
+
+def _uuid_rules(sources: _Sources) -> list[tuple[str, re.Pattern[str]]]:
+    # Every pack's patterns, enabled or not: recognising an identifier reads nothing,
+    # and registered work must be found even before a pack is enabled.
+    return [
+        (i.kind, i.pattern)
+        for pack in sources.services.registry.packs.values()
+        for i in pack.identifiers
+        if i.kind in UUID_KINDS
+    ]
+
+
+def _stage_rules(sources: _Sources) -> list[StageRule]:
+    return [rule for pack in sources.packs for rule in pack.stages]
+
+
+def parse_link(sources: _Sources, url: str) -> LinkTarget | None:
+    """Which actor owns a link, by its manifest, and its native ID by its adapter."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = parts.hostname.lower()
+    for actor in sources.actors():
+        for rule in actor.manifest.links:
+            if rule.host == host and rule.path.fullmatch(parts.path):
+                parser = getattr(actor.adapter, "parse_link", None)
+                native = parser(rule.object, parts.path) if callable(parser) else None
+                return LinkTarget(actor.id, rule.object, native, url)
+    return None
+
+
+def route(sources: _Sources, query: str) -> Route:
+    found = Route()
+    lowered = query.lower()
+    for kind, pattern in _uuid_rules(sources):
+        for match in pattern.finditer(lowered):
+            if match.group(0) not in found.uuids:
+                found.uuids.append(match.group(0))
+                found.patterns.append(f"pack:{kind}")
+    for url in _URL.findall(query):
+        target = parse_link(sources, url.rstrip(".,;:!?"))
+        if target is not None:
+            found.links.append(target)
+            found.patterns.append(f"{target.actor_id}:link:{target.kind}")
+    for actor in sources.actors():
+        for rule in actor.manifest.identifiers:
+            if rule.pattern.fullmatch(query.strip()):
+                found.native.append((actor.id, rule.object, query.strip()))
+                found.patterns.append(f"{actor.id}:{rule.name}")
+    if not (found.uuids or found.links or found.native):
+        found.free_text = query.strip()
+        found.patterns.append("free_text")
+    return found
+
+
+def _carries(obj: SourceObject, value: str) -> bool:
+    """Whether the object itself holds the identifier: a search hit counts only then."""
+    return value in {i.lower() for i in obj.identifiers} or value in obj.title.lower()
+
+
+# --- the trail being built --------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Artifact:
+    ref: SourceRef
+    actor_id: str
+    status: str = "ok"  # ok | not_found | inaccessible
+    freshness: str = "unknown"  # fresh | stale | unknown
+    current: artifacts.Current | None = None
+    hop: int = 0
+    links: tuple[str, ...] = ()  # raw links from a live read, this call only
+
+    @property
+    def id(self) -> str:
+        return self.ref.source_ref_id
+
+    @property
+    def title(self) -> str:
+        return self.current.title if self.current else ""
+
+    @property
+    def identifiers(self) -> tuple[str, ...]:
+        if self.current is None:
+            return ()
+        found = self.current.facts.get("identifiers")
+        return tuple(found) if isinstance(found, list) else ()
+
+    @property
+    def state(self) -> dict[str, object]:
+        if self.current is None:
+            return {}
+        found = self.current.facts.get("state")
+        return dict(found) if isinstance(found, dict) else {}
+
+
+class _Builder:
+    """Registers what the sources return and relates it, within the bounds."""
+
+    def __init__(self, sources: _Sources) -> None:
+        self.sources = sources
+        self.conn = sources.conn
+        self.scope = sources.scope
+        self.items: dict[str, Artifact] = {}
+        self.outside: list[dict[str, object]] = []
+        self.missing: list[dict[str, object]] = []
+        self.full = False
+        self.live: set[str] = set()  # artifacts read from a source in this call
+
+    def _freshness(self, current: artifacts.Current | None) -> str:
+        if current is None:
+            return "unknown"
+        fetched = _parse(current.fetched_at)
+        if fetched is None:
+            return "unknown"
+        return "fresh" if self.sources.services.now() - fetched < FRESH_FOR else "stale"
+
+    def load(self, ref: SourceRef) -> Artifact:
+        """An artifact as the registry last saw it, without calling the source."""
+        if ref.source_ref_id in self.items:
+            return self.items[ref.source_ref_id]
+        current = artifacts.latest(self.conn, self.scope, ref.source_ref_id)
+        item = Artifact(
+            ref=ref,
+            actor_id=ref.provider,
+            status=artifacts.fetch_status(self.conn, self.scope, ref.source_ref_id) or "ok",
+            current=current,
+            freshness=self._freshness(current),
+            hop=1,
+        )
+        self.items[item.id] = item
+        return item
+
+    def observe(self, obj: SourceObject, hop: int) -> Artifact | None:
+        """Register a live object; ``None`` once the artifact cap is reached."""
+        actor = self.sources.actor(obj.actor_id)
+        if actor is None:
+            return None
+        ref, _ = repository.upsert_source_ref(
+            self.conn,
+            self.scope,
+            provider=actor.id,
+            account_boundary=self.sources.account(actor.id),
+            native_id=obj.native_id,
+            kind=obj.kind,
+            url=obj.link or None,
+        )
+        if ref.source_ref_id not in self.items and len(self.items) >= MAX_ARTIFACTS:
+            self.full = True
+            return None
+        declared = actor.manifest.objects.get(obj.kind, ())
+        stage, named = self._stage_of(obj)
+        facts: dict[str, object] = {
+            "state": {k: _plain(v) for k, v in obj.state.items() if k in declared},
+            "identifiers": sorted({i.lower() for i in obj.identifiers}),
+            "container": obj.container,
+            "stage": stage,
+            "named": [list(pair) for pair in named],
+        }
+        connection = self.sources.connections.get(actor.id)
+        artifacts.record_observation(
+            self.conn,
+            self.scope,
+            source_ref_id=ref.source_ref_id,
+            kind=obj.kind,
+            title=_title(obj.title),
+            location=obj.link or None,
+            facts=facts,
+            body=obj.text,
+            connection_id=connection.connection_id if connection else None,
+            now=_now_iso(self.sources.services.now()),
+        )
+        current = artifacts.latest(self.conn, self.scope, ref.source_ref_id)
+        previous = self.items.get(ref.source_ref_id)
+        item = Artifact(
+            ref=ref,
+            actor_id=actor.id,
+            status="ok",
+            freshness="fresh",
+            current=current,
+            hop=min(hop, previous.hop) if previous else hop,
+            links=obj.links,
+        )
+        self.items[item.id] = item
+        self.live.add(item.id)
+        return item
+
+    def _stage_of(self, obj: SourceObject) -> tuple[str | None, list[tuple[str, str]]]:
+        """The trail stage and the identifiers a pack's stage rule reads in the object's
+        header: its title, or the first line of its text when it has no title (a
+        comment). Only the stage and the identifiers are kept, never the text."""
+        header = obj.title or (obj.text.strip().splitlines() or [""])[0]
+        header = _title(header)
+        for rule in _stage_rules(self.sources):
+            match = rule.title.search(header)
+            if match:
+                named = [(k, v.lower()) for k, v in match.groupdict().items() if v]
+                return rule.stage, sorted(named)
+        actor = self.sources.services.registry.actor(obj.actor_id)
+        return (actor.manifest.stages.get(obj.kind) if actor else None), []
+
+    def failed(self, item: Artifact, reason: str) -> None:
+        if reason in ("not_found", "inaccessible"):
+            artifacts.record_fetch_failure(
+                self.conn, self.scope, item.id, reason, now=_now_iso(self.sources.services.now())
+            )
+            item.status = reason
+        else:
+            item.freshness = "unknown"  # an outage: never reported as absent (§11.1)
+
+    def contains(self, item: Artifact, value: str) -> bool:
+        return value in item.identifiers or value in item.title.lower()
+
+    def stage(self, item: Artifact) -> str | None:
+        stage = item.current.facts.get("stage") if item.current else None
+        if isinstance(stage, str):
+            return stage
+        actor = self.sources.services.registry.actor(item.actor_id)
+        return actor.manifest.stages.get(item.ref.kind) if actor else None
+
+    def title_identifiers(self, item: Artifact) -> list[tuple[str, str]]:
+        """``(kind, value)`` pairs a stage rule read in the header, such as the
+        response UUID in a findings line."""
+        named = item.current.facts.get("named") if item.current else None
+        if not isinstance(named, list):
+            return []
+        return [
+            (p[0], p[1])
+            for p in named
+            if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p)
+        ]
+
+    # -- expansion ---------------------------------------------------------------
+
+    def expand(self, item: Artifact) -> None:
+        """Fetch what the item links to, inside the pack, one hop further out."""
+        if item.hop >= MAX_HOPS:
+            return
+        for url in item.links:
+            target = parse_link(self.sources, url)
+            if target is None:
+                continue  # a host no manifest recognises: never fetched (AT-D11)
+            actor = self.sources.actor(target.actor_id)
+            if actor is None or target.native_id is None:
+                self._missing_link(target, "no reader for this link in this version")
+                continue
+            if not self.sources.time_left() or self.full:
+                self.sources.mark(actor.id, "partial")
+                return
+            known = self._known(actor.id, target.native_id)
+            result = self.sources.fetch(actor, target.kind, target.native_id, url)
+            if isinstance(result, SourceObject):
+                linked = self.observe(result, item.hop + 1)
+            elif result == "outside_pack":
+                entry = {"provider": actor.id, "kind": target.kind, "url": url}
+                if entry not in self.outside:
+                    self.outside.append(entry)
+                continue
+            elif result == "not_connected":
+                self._missing_link(target, "source not connected")
+                continue
+            elif known is not None:
+                linked = self.load(known)
+                self.failed(linked, result)
+            else:
+                if result in ("not_found", "inaccessible"):
+                    self._missing_link(target, f"linked object {result.replace('_', ' ')}")
+                continue
+            if linked is None or linked.id == item.id or item.current is None:
+                continue
+            evidence = [item.current.obs_id]
+            if linked.current is not None:
+                evidence.append(linked.current.obs_id)
+            artifacts.relate(
+                self.conn,
+                self.scope,
+                from_ref=item.id,
+                to_ref=linked.id,
+                type="links_to",
+                verification="verified",
+                evidence=evidence,
+            )
+
+    def _known(self, actor_id: str, native_id: str) -> SourceRef | None:
+        for ref_id in artifacts.source_refs_by_native_id(
+            self.conn, self.scope, actor_id, native_id
+        ):
+            ref = repository.get_source_ref(self.conn, self.scope, ref_id)
+            if ref is not None:
+                return ref
+        return None
+
+    def _missing_link(self, target: LinkTarget, reason: str) -> None:
+        actor = self.sources.services.registry.actor(target.actor_id)
+        name = actor.manifest.name if actor else target.actor_id
+        entry = {"expected": f"{name} {target.kind}", "reason": reason, "url": target.url}
+        if entry not in self.missing:
+            self.missing.append(entry)
+
+
+# --- find_work --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _Candidate:
+    work: repository.WorkItem
+    rank: int
+    match: str
+    confidence: str
+    evidence: list[dict[str, object]] = field(default_factory=list)
+
+
+_RANKS = {"exact_identifier": 0, "source_link": 1, "live_identifier": 2, "title_text": 3}
+
+
+def _evidence(item: Artifact, matched_on: str) -> dict[str, object]:
+    return {
+        "source_ref_id": item.id,
+        "provider": item.actor_id,
+        "url": item.ref.url,
+        "matched_on": matched_on,
+    }
+
+
+def _hit(obj: SourceObject, matched_on: str) -> dict[str, object]:
+    return {
+        "provider": obj.actor_id,
+        "kind": obj.kind,
+        "url": obj.link,
+        "title": _title(obj.title),
+        "matched_on": matched_on,
+    }
+
+
+def _register_from_hits(
+    builder: _Builder, value: str, hits: list[Artifact]
+) -> repository.WorkItem | None:
+    """Register work for a UUID the sources hold but nobody seeded (design §7.1)."""
+    kinds: dict[str, str] = {}
+    title = ""
+    for stage_wanted in ("brief", "findings", None):
+        for item in hits:
+            stage = builder.stage(item)
+            if stage_wanted is not None and stage != stage_wanted:
+                continue
+            pairs = builder.title_identifiers(item)
+            if any(v == value for _, v in pairs):
+                kinds.update({k: v for k, v in pairs})
+            if not title and item.title:
+                title = item.title
+    identifiers = [(k, v) for k, v in sorted(kinds.items())] or [("request_uuid", value)]
+    if value not in {v for _, v in identifiers}:
+        identifiers.append(("request_uuid", value))
+    item, _created = repository.register_observed_work(
+        builder.conn, builder.scope, title=title, identifiers=identifiers
+    )
+    return item
+
+
+def find_work(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    services: Services,
+    query: str,
+    limit: int = 5,
+) -> dict[str, object]:
+    candidates: dict[str, _Candidate] = {}
+    unregistered: list[dict[str, object]] = []
+    tried: set[str] = set()
+
+    def add(work: repository.WorkItem, how: str, evidence: Iterable[dict[str, object]] = ()):
+        rank = _RANKS[how]
+        match = "exact_identifier" if how == "live_identifier" else how
+        confidence = "candidate" if how == "title_text" else "verified"
+        found = candidates.get(work.work_id)
+        if found is None or rank < found.rank:
+            found = _Candidate(work, rank, match, confidence, found.evidence if found else [])
+            candidates[work.work_id] = found
+        for entry in evidence:
+            if entry not in found.evidence and len(found.evidence) < 10:
+                found.evidence.append(entry)
+
+    with _Sources(conn, scope, services) as sources:
+        how = route(sources, query)
+        builder = _Builder(sources)
+
+        # Registered work first: exact identifiers, then links to attached sources.
+        for value in how.uuids:
+            for work in repository.find_work_by_identifier(conn, scope, value):
+                add(work, "exact_identifier")
+        for target in how.links:
+            if target.native_id is None:
+                continue
+            for ref_id in artifacts.source_refs_by_native_id(
+                conn, scope, target.actor_id, target.native_id
+            ):
+                ref = repository.get_source_ref(conn, scope, ref_id)
+                for work_id in artifacts.works_for_source(conn, scope, ref_id):
+                    work = repository.get_work(conn, scope, work_id)
+                    if work is not None and ref is not None:
+                        add(work, "source_link", [_evidence(builder.load(ref), "source_link")])
+
+        # Live search on each identifier, routed to the actors that can search for it.
+        for value in how.uuids:
+            hits: list[Artifact] = []
+            for actor in sources.actors():
+                search = actor.manifest.search
+                if search is None or not set(search.identifiers) & set(UUID_KINDS):
+                    continue
+                tried.add(actor.id)
+                for obj in sources.search(actor, value):
+                    if not _carries(obj, value):
+                        continue  # a loose hit is not evidence and is not recorded (AT-D1)
+                    item = builder.observe(obj, 1)
+                    if item is not None:
+                        hits.append(item)
+            works = repository.find_work_by_identifier(conn, scope, value)
+            if not works and hits:
+                registered = _register_from_hits(builder, value, hits)
+                works = [registered] if registered else []
+            for work in works:
+                for item in hits:
+                    if item.current is not None:
+                        artifacts.attach(
+                            conn,
+                            scope,
+                            work_id=work.work_id,
+                            source_ref_id=item.id,
+                            obs_id=item.current.obs_id,
+                        )
+                add(work, "live_identifier", [_evidence(i, "request_uuid") for i in hits])
+
+        # A link not attached to any work yet: read it, and show it as a hit.
+        for target in how.links:
+            actor = sources.actor(target.actor_id)
+            if actor is None or target.native_id is None:
+                continue
+            tried.add(actor.id)
+            result = sources.fetch(actor, target.kind, target.native_id, target.url)
+            if not isinstance(result, SourceObject):
+                continue
+            item = builder.observe(result, 1)
+            if item is not None and not artifacts.works_for_source(conn, scope, item.id):
+                unregistered.append(_hit(result, "source_link"))
+
+        for actor_id, kind, value in how.native:
+            actor = sources.actor(actor_id)
+            if actor is None:
+                continue
+            tried.add(actor_id)
+            result = sources.fetch(actor, kind, value, None)
+            if isinstance(result, SourceObject):
+                item = builder.observe(result, 1)
+                attached = artifacts.works_for_source(conn, scope, item.id) if item else []
+                for work_id in attached:
+                    work = repository.get_work(conn, scope, work_id)
+                    if work is not None and item is not None:
+                        add(work, "source_link", [_evidence(item, "native_id")])
+                if not attached:
+                    unregistered.append(_hit(result, "native_id"))
+
+        # Free text: titles of registered work (candidates only), and live text hits.
+        if how.free_text:
+            for work_id, _title_text in artifacts.works_by_title(
+                conn, scope, how.free_text, MAX_LIMIT
+            ):
+                work = repository.get_work(conn, scope, work_id)
+                if work is not None:
+                    add(work, "title_text")
+            for actor in sources.actors():
+                if actor.manifest.search is None or not actor.manifest.search.free_text:
+                    continue
+                tried.add(actor.id)
+                for obj in sources.search(actor, how.free_text):
+                    # A text hit is not evidence: it is shown, never recorded or attached.
+                    unregistered.append(_hit(obj, "free_text"))
+
+        # Hits on identifiers that no work holds (no seeding needed to see them).
+        for value in how.uuids:
+            for item in builder.items.values():
+                if builder.contains(item, value) and not artifacts.works_for_source(
+                    conn, scope, item.id
+                ):
+                    entry = {
+                        "provider": item.actor_id,
+                        "kind": item.ref.kind,
+                        "url": item.ref.url,
+                        "title": item.title,
+                        "matched_on": "request_uuid",
+                    }
+                    if entry not in unregistered:
+                        unregistered.append(entry)
+
+        ranked = sorted(candidates.values(), key=lambda c: (c.rank, c.work.created_at))
+        top = [c for c in ranked if ranked and c.rank == ranked[0].rank]
+        ambiguous = len(top) >= 2
+        result_sources = {a: sources.status.get(a, "ok") for a in sorted(tried)}
+        if not ranked or ambiguous:
+            artifacts.record_miss(
+                conn,
+                scope,
+                reason="ambiguous" if ambiguous else "no_candidate",
+                query=query,
+                matched_patterns=how.patterns,
+                actors_tried=sorted(tried),
+                result_counts={
+                    "candidates": len(ranked),
+                    "unregistered_hits": len(unregistered),
+                },
+            )
+        return {
+            "candidates": [
+                {
+                    "work_id": c.work.work_id,
+                    "title": c.work.title,
+                    "match": c.match,
+                    "evidence": c.evidence,
+                    "confidence": c.confidence,
+                }
+                for c in ranked[:limit]
+            ],
+            "unregistered_hits": unregistered[:MAX_LIMIT],
+            "sources": result_sources,
+            "ambiguous": ambiguous,
+        }
+
+
+# --- get_work_trail ---------------------------------------------------------------------
+
+
+def _decisive(actor: Actor | None, kind: str) -> set[str]:
+    """State fields a manifest rule decides on for this kind: where duplicates conflict."""
+    if actor is None:
+        return set()
+    return {f for rule in actor.manifest.interventions if rule.object == kind for f, _ in rule.when}
+
+
+def _norm(title: str) -> str:
+    return " ".join(title.casefold().split())
+
+
+def _duplicates(builder: _Builder) -> None:
+    items = sorted(
+        (i for i in builder.items.values() if i.status == "ok" and i.current and i.title),
+        key=lambda i: i.id,
+    )
+    for n, a in enumerate(items):
+        for b in items[n + 1 :]:
+            if (a.actor_id, a.ref.kind) != (b.actor_id, b.ref.kind):
+                continue
+            ratio = difflib.SequenceMatcher(None, _norm(a.title), _norm(b.title)).ratio()
+            if ratio < DUPLICATE_RATIO:
+                continue
+            fields = _decisive(builder.sources.services.registry.actor(a.actor_id), a.ref.kind)
+            differ = any(a.state.get(f) != b.state.get(f) for f in fields)
+            artifacts.relate(
+                builder.conn,
+                builder.scope,
+                from_ref=a.id,
+                to_ref=b.id,
+                type="duplicate_candidate",
+                verification="conflicting" if differ else "candidate",
+                evidence=[a.current.obs_id, b.current.obs_id],  # type: ignore[union-attr]
+            )
+
+
+def _matches(rule_value: object, actual: object, owner: str | None) -> bool:
+    if rule_value == "owner":
+        return owner is not None and actual == owner
+    return actual == rule_value
+
+
+def work_trail(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    services: Services,
+    work_id: str,
+    refresh: str = "if_stale",
+) -> dict[str, object] | None:
+    """The work item's trail, or ``None`` if it is absent or another tenant's."""
+    work = repository.get_work(conn, scope, work_id)
+    if work is None:
+        return None
+    with _Sources(conn, scope, services) as sources:
+        builder = _Builder(sources)
+        for ref in repository.list_work_sources(conn, scope, work_id):
+            builder.load(ref)
+        known = list(builder.items.values())
+        live = refresh == "always" or (
+            refresh == "if_stale" and (not known or any(i.freshness != "fresh" for i in known))
+        )
+        if live:
+            _refresh(builder, work)
+        identifiers = repository.list_identifiers(conn, scope, work_id)
+        values = {v for _, v in identifiers}
+
+        # Relate: everything that carries the work's identifier mentions the anchor.
+        stages = {i.id: builder.stage(i) for i in builder.items.values()}
+        carriers = [
+            i for i in builder.items.values() if any(builder.contains(i, v) for v in values)
+        ]
+        carriers.sort(key=lambda i: (stages[i.id] != "brief", i.ref.first_seen_at, i.id))
+        if live and carriers:
+            anchor = carriers[0]
+            for item in carriers[1:]:
+                if anchor.current and item.current:
+                    artifacts.relate(
+                        conn,
+                        scope,
+                        from_ref=item.id,
+                        to_ref=anchor.id,
+                        type="mentions_identifier",
+                        verification="verified",
+                        evidence=[item.current.obs_id, anchor.current.obs_id],
+                    )
+        if live:
+            _duplicates(builder)
+
+        return _trail(builder, work, identifiers, stages, refresh)
+
+
+def _refresh(builder: _Builder, work: repository.WorkItem) -> None:
+    sources, conn, scope = builder.sources, builder.conn, builder.scope
+    searched: set[str] = set()
+    queue = [v for _, v in repository.list_identifiers(conn, scope, work.work_id)]
+    while queue:
+        value = queue.pop(0)
+        if value in searched:
+            continue
+        searched.add(value)
+        for actor in sources.actors():
+            search = actor.manifest.search
+            if search is None or not set(search.identifiers) & set(UUID_KINDS):
+                continue
+            for obj in sources.search(actor, value):
+                if not _carries(obj, value):
+                    continue  # a loose hit is not evidence and is not recorded (AT-D1)
+                item = builder.observe(obj, 1)
+                if item is None or item.current is None:
+                    continue
+                artifacts.attach(
+                    conn, scope, work_id=work.work_id, source_ref_id=item.id,
+                    obs_id=item.current.obs_id,
+                )  # fmt: skip
+                # A findings title names the response UUID: it belongs to this work.
+                pairs = builder.title_identifiers(item)
+                if any(v == value for _, v in pairs):
+                    for kind, other in pairs:
+                        if other != value and repository.add_observed_identifier(
+                            conn, scope, work.work_id, kind, other
+                        ):
+                            queue.append(other)
+
+    # Re-read what is attached but was not found again by search this time.
+    for item in list(builder.items.values()):
+        if item.id in builder.live:
+            continue
+        actor = sources.actor(item.actor_id)
+        if actor is None:
+            continue
+        result = sources.fetch(actor, item.ref.kind, item.ref.native_id, item.ref.url)
+        if isinstance(result, SourceObject):
+            builder.observe(result, item.hop)
+        elif result == "outside_pack":
+            builder.failed(item, "inaccessible")
+        else:
+            builder.failed(item, result if result != "not_connected" else "unknown")
+
+    for item in sorted(builder.items.values(), key=lambda i: (i.hop, i.id)):
+        if item.hop < MAX_HOPS and item.status == "ok":
+            builder.expand(item)
+    # What the work's own artifacts link to is part of its trail (verified links_to).
+    for linked in builder.items.values():
+        if linked.current is not None and linked.hop > 1:
+            artifacts.attach(
+                conn, scope, work_id=work.work_id, source_ref_id=linked.id,
+                obs_id=linked.current.obs_id,
+            )  # fmt: skip
+
+
+def _trail(
+    builder: _Builder,
+    work: repository.WorkItem,
+    identifiers: list[tuple[str, str]],
+    stages: dict[str, str | None],
+    refresh: str,
+) -> dict[str, object]:
+    sources, conn, scope = builder.sources, builder.conn, builder.scope
+    registry = sources.services.registry
+    items = sorted(builder.items.values(), key=lambda i: (i.ref.first_seen_at, i.id))
+    for item in items:
+        stages.setdefault(item.id, builder.stage(item))
+
+    out_artifacts: list[dict[str, object]] = []
+    for item in items:
+        current = item.current
+        entry: dict[str, object] = {
+            "artifact_id": item.id,
+            "provider": item.actor_id,
+            "kind": item.ref.kind,
+            "native_id": item.ref.native_id,
+            "url": (current.location if current and current.location else item.ref.url),
+            "title": item.title,
+            "stage": stages.get(item.id),
+            "current": {
+                "status": item.status,
+                "state": item.state,
+                "observed_at": current.observed_at if current else None,
+                "fetched_at": current.fetched_at if current else None,
+            },
+            "version": {
+                "version_id": current.version_id if current else None,
+                "revision": None,
+                "versions": artifacts.version_count(conn, scope, item.id),
+            },
+            "canonical": None,
+            "freshness": item.freshness,
+        }
+        out_artifacts.append(entry)
+
+    relationships = [
+        {
+            "relationship_id": r.rel_id,
+            "from": r.from_ref,
+            "to": r.to_ref,
+            "type": r.type,
+            "verification": r.verification,
+            "evidence": list(r.evidence),
+        }
+        for r in artifacts.relationships_among(conn, scope, builder.items)
+    ]
+
+    by_stage: dict[str, list[str]] = {}
+    for item in items:
+        stage = stages.get(item.id)
+        if stage:
+            by_stage.setdefault(stage, []).append(item.id)
+    out_stages = [{"stage": s, "artifacts": by_stage[s]} for s in STAGE_ORDER if s in by_stage]
+
+    interventions: list[dict[str, object]] = []
+    for item in items:
+        actor = registry.actor(item.actor_id)
+        if actor is None or item.status != "ok" or item.current is None:
+            continue
+        state = item.state
+        owner = sources.owner(item.actor_id)
+        for rule in actor.manifest.interventions:
+            if rule.object != item.ref.kind:
+                continue
+            if all(_matches(value, state.get(f), owner) for f, value in rule.when):
+                interventions.append(
+                    {
+                        "kind": rule.kind,
+                        "summary": (
+                            f"{actor.manifest.name} {item.ref.kind} “{item.title[:100]}” needs you"
+                        ),
+                        "artifact_id": item.id,
+                        "facts": {f: state.get(f) for f in rule.evidence},
+                        "evidence": [item.current.obs_id],
+                        "actor": "owner",
+                    }
+                )
+
+    missing = list(builder.missing)
+    if "brief" in by_stage and "findings" not in by_stage:
+        briefs = [i for i in items if stages.get(i.id) == "brief" and i.current]
+        interventions.append(
+            {
+                "kind": "missing_deliverable",
+                "summary": "The brief has no findings in the connected sources yet",
+                "artifact_id": briefs[0].id if briefs else None,
+                "facts": {},
+                "evidence": [i.current.obs_id for i in briefs if i.current],
+                "actor": "owner",
+            }
+        )
+        missing.append(
+            {"expected": "findings for the brief", "reason": "not found in any connected source"}
+        )
+
+    source_status: dict[str, str] = {}
+    for actor in sources.actors():
+        status = (
+            sources.static_status(actor)
+            if refresh == "never"
+            else sources.status.get(actor.id, sources.static_status(actor))
+        )
+        source_status[actor.id] = status
+        if actor.adapter is not None and status in ("needs_reauth", "not_configured"):
+            interventions.append(
+                {
+                    "kind": "reconnect_source",
+                    "summary": f"Connect {actor.manifest.name} so Bosworth can read it",
+                    "artifact_id": None,
+                    "facts": {"status": status},
+                    "evidence": [],
+                    "actor": "owner",
+                }
+            )
+    for item in items:
+        if item.freshness in ("stale", "unknown") and item.current is not None:
+            interventions.append(
+                {
+                    "kind": "stale_source",
+                    "summary": f"Bosworth could not read this {item.ref.kind} again just now",
+                    "artifact_id": item.id,
+                    "facts": {"fetched_at": item.current.fetched_at},
+                    "evidence": [item.current.obs_id],
+                    "actor": "owner",
+                }
+            )
+
+    complete = (
+        bool(items)
+        and all(s == "ok" for s in source_status.values())
+        and not missing
+        and not builder.outside
+        and not builder.full
+        and all(i.status == "ok" and i.freshness == "fresh" for i in items)
+    )
+    return {
+        "work_id": work.work_id,
+        "title": work.title,
+        "identifiers": [v for _, v in identifiers],
+        "stages": out_stages,
+        "artifacts": out_artifacts,
+        "relationships": relationships,
+        "assertions": [],
+        "open_loops": [],
+        "decisions": [],
+        "interventions": interventions,
+        "missing": missing,
+        "outside_pack": builder.outside,
+        "sources": source_status,
+        "complete": complete,
+    }

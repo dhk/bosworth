@@ -5,8 +5,9 @@ Rules:
 * Never edit or reorder a migration once it is on ``main``. Add a new one.
 * Migration 1 holds the identity, work, source, journal and audit tables that PR 3
   needs. Migration 2 (PR 4) adds connections, sealed credentials and pack enablement.
-  Artifact versions, observations, relationships and notes arrive with the PRs that
-  use them (design §17), as later migrations.
+  Migration 3 (PR 7) adds the artifact registry: versions, observations, each
+  source's last fetch outcome, relationships with their evidence, and the
+  routing-miss log. Notes arrive with the PR that uses them (design §17).
 * Tables are ``STRICT`` so SQLite rejects values of the wrong type instead of storing
   them silently. Every tenant-owned table carries ``tenant_id``.
 """
@@ -166,6 +167,92 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             FOREIGN KEY (tenant_id, pack_id)
                 REFERENCES pack_enablements (tenant_id, pack_id) ON DELETE CASCADE
         ) STRICT;
+        """,
+    ),
+    (
+        3,
+        """
+        -- One row per distinct state of a source object. Sources without revisions
+        -- (Todoist) are versioned by a hash of what Bosworth extracts, never the body.
+        CREATE TABLE artifact_versions (
+            version_id    TEXT PRIMARY KEY,
+            tenant_id     TEXT NOT NULL REFERENCES tenants (tenant_id),
+            source_ref_id TEXT NOT NULL REFERENCES source_refs (source_ref_id),
+            revision      TEXT,
+            content_hash  TEXT,
+            title         TEXT NOT NULL,
+            location      TEXT,
+            observed_at   TEXT NOT NULL,
+            fetched_at    TEXT NOT NULL,
+            origin        TEXT NOT NULL CHECK (origin IN ('observed', 'imported'))
+        ) STRICT;
+        CREATE UNIQUE INDEX artifact_versions_identity ON artifact_versions
+            (tenant_id, source_ref_id, ifnull(revision, ''), ifnull(content_hash, ''));
+
+        -- Typed facts per version. A repeat observation of the same version moves
+        -- fetched_at forward instead of adding a row (AT-E4).
+        CREATE TABLE observations (
+            obs_id        TEXT PRIMARY KEY,
+            tenant_id     TEXT NOT NULL REFERENCES tenants (tenant_id),
+            source_ref_id TEXT NOT NULL REFERENCES source_refs (source_ref_id),
+            version_id    TEXT REFERENCES artifact_versions (version_id),
+            kind          TEXT NOT NULL,
+            facts_json    TEXT NOT NULL,
+            provenance    TEXT NOT NULL CHECK (
+                provenance IN ('source_fact', 'owner_assertion', 'document_assertion')
+            ),
+            connection_id TEXT,
+            observed_at   TEXT NOT NULL,
+            fetched_at    TEXT NOT NULL,
+            UNIQUE (tenant_id, source_ref_id, version_id, provenance)
+        ) STRICT;
+        CREATE INDEX observations_source ON observations (tenant_id, source_ref_id);
+
+        -- The last fetch outcome per source: ok, not_found or inaccessible (§13).
+        CREATE TABLE source_status (
+            source_ref_id TEXT PRIMARY KEY REFERENCES source_refs (source_ref_id),
+            tenant_id     TEXT NOT NULL REFERENCES tenants (tenant_id),
+            status        TEXT NOT NULL CHECK (status IN ('ok', 'not_found', 'inaccessible')),
+            checked_at    TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE relationships (
+            rel_id       TEXT PRIMARY KEY,
+            tenant_id    TEXT NOT NULL REFERENCES tenants (tenant_id),
+            from_ref     TEXT NOT NULL REFERENCES source_refs (source_ref_id),
+            to_ref       TEXT NOT NULL REFERENCES source_refs (source_ref_id),
+            type         TEXT NOT NULL CHECK (type IN (
+                'links_to', 'mentions_identifier', 'derived_from', 'supersedes',
+                'duplicate_candidate'
+            )),
+            verification TEXT NOT NULL CHECK (
+                verification IN ('verified', 'asserted', 'candidate', 'conflicting')
+            ),
+            observer     TEXT NOT NULL CHECK (observer IN ('resolver', 'owner')),
+            created_at   TEXT NOT NULL,
+            UNIQUE (tenant_id, from_ref, to_ref, type)
+        ) STRICT;
+
+        CREATE TABLE relationship_evidence (
+            rel_id    TEXT NOT NULL REFERENCES relationships (rel_id),
+            obs_id    TEXT NOT NULL REFERENCES observations (obs_id),
+            tenant_id TEXT NOT NULL REFERENCES tenants (tenant_id),
+            PRIMARY KEY (rel_id, obs_id)
+        ) STRICT;
+
+        -- find_work queries that found nothing or found a tie (§7.1). Never the text.
+        CREATE TABLE routing_misses (
+            miss_id          TEXT PRIMARY KEY,
+            tenant_id        TEXT NOT NULL REFERENCES tenants (tenant_id),
+            at               TEXT NOT NULL,
+            reason           TEXT NOT NULL CHECK (reason IN ('no_candidate', 'ambiguous')),
+            query_hash       TEXT NOT NULL,
+            query_length     INTEGER NOT NULL,
+            matched_patterns TEXT NOT NULL,
+            actors_tried     TEXT NOT NULL,
+            result_counts    TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX routing_misses_tenant ON routing_misses (tenant_id, at);
         """,
     ),
 )

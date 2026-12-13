@@ -1,9 +1,10 @@
-"""The MCP tools PR 4 adds: ``list_capabilities`` and ``get_connection_status``.
+"""The MCP tools: ``list_capabilities`` and ``get_connection_status`` (PR 4),
+``find_work`` and ``get_work_trail`` (PR 7, design §7.1 and §7.2).
 
 Every call: identity from the verified token only, ``authorize`` against live
 membership (one audit event per decision, which also checks ``tenant_id``), then
-argument checks and work under the returned scope. Both
-tools are read only. Errors follow design §7.6: ``access denied`` for every
+argument checks and work under the returned scope. Every
+tool is read only towards the sources. Errors follow design §7.6: ``access denied`` for every
 authorization failure and for a connection that is absent or another tenant's,
 ``invalid_argument: <field>`` for bad input, and ``internal_error`` with a correlation
 ID for anything else, whose detail goes only to the (scrubbed) server log.
@@ -25,12 +26,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from bosworth import capabilities
+from bosworth import capabilities, resolver
 from bosworth.audit import SqliteAuditSink
 from bosworth.capabilities import MAX_INTENT, Services
 from bosworth.policy import (
     CAPABILITIES_READ,
     CONNECTIONS_READ,
+    WORK_READ,
     AccessDenied,
     InvalidArgument,
     Principal,
@@ -43,6 +45,7 @@ from bosworth.store.repository import SqliteMembershipStore
 log = logging.getLogger(__name__)
 
 MAX_CONNECTION_ID = 64
+MAX_WORK_ID = 64
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 
 
@@ -147,4 +150,63 @@ def register_tools(server: MCPServer, services: Services) -> None:
 
         return await anyio.to_thread.run_sync(
             lambda: _run(services, principal, tenant_id, CONNECTIONS_READ, work)
+        )
+
+    @server.tool(
+        name="find_work",
+        title="Find work",
+        description=(
+            "Find the work a request UUID, response UUID, source link or title text "
+            "refers to (query, up to 500 characters). Returns registered work with the "
+            "evidence for each match, hits in the connected sources that no work holds "
+            "yet, each source's status, and whether the match is ambiguous. A title "
+            "match is only ever a candidate."
+        ),
+        annotations=READ_ONLY,
+    )
+    async def find_work(query: str, limit: int = 5, tenant_id: str | None = None) -> dict[str, Any]:
+        principal = _principal()
+
+        def work(conn: Any, scope: TenantScope) -> dict[str, Any]:
+            text = _text_arg("query", query, resolver.MAX_QUERY)
+            if not text or not text.strip():
+                raise InvalidArgument("query")
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise InvalidArgument("limit")
+            if not 1 <= limit <= resolver.MAX_LIMIT:
+                raise InvalidArgument("limit")
+            return resolver.find_work(conn, scope, services, text, limit)
+
+        return await anyio.to_thread.run_sync(
+            lambda: _run(services, principal, tenant_id, WORK_READ, work)
+        )
+
+    @server.tool(
+        name="get_work_trail",
+        title="Get work trail",
+        description=(
+            "Recover a work item's trail across the connected sources: its artifacts "
+            "with current state and freshness, how they relate, its stages, what is "
+            "missing, and what needs you. refresh is if_stale (default), always or never."
+        ),
+        annotations=READ_ONLY,
+    )
+    async def get_work_trail(
+        work_id: str, refresh: str = "if_stale", tenant_id: str | None = None
+    ) -> dict[str, Any]:
+        principal = _principal()
+
+        def work(conn: Any, scope: TenantScope) -> dict[str, Any]:
+            wanted = _text_arg("work_id", work_id, MAX_WORK_ID)
+            if not wanted:
+                raise InvalidArgument("work_id")
+            if refresh not in resolver.REFRESH_MODES:
+                raise InvalidArgument("refresh")
+            result = resolver.work_trail(conn, scope, services, wanted, refresh)
+            if result is None:
+                raise AccessDenied  # absent and other-tenant IDs read the same
+            return result
+
+        return await anyio.to_thread.run_sync(
+            lambda: _run(services, principal, tenant_id, WORK_READ, work)
         )

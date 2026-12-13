@@ -318,6 +318,98 @@ def create_work(
     return item
 
 
+def _clean_title(title: str) -> str:
+    """A source's title made safe for a work item: no control characters, bounded."""
+    text = "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in title)
+    return " ".join(text.split())[:MAX_TITLE].strip()
+
+
+def register_observed_work(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    *,
+    title: str,
+    identifiers: Iterable[tuple[str, str]],
+) -> tuple[WorkItem, bool]:
+    """Register a work item that the resolver found in the sources (design §7.1).
+
+    Only a request or response UUID seen in a live source object makes one, so
+    ``find_work`` works without the owner seeding every item first. Returns the item
+    and whether it was created; if another call registered the same identifier first,
+    that item is returned instead. Recorded as ``work_seeded`` with origin ``observed``.
+    """
+    _require(scope, journal.RECORDING_OPERATIONS)
+    pairs: list[tuple[str, str]] = []
+    for kind, value in identifiers:
+        if kind not in ("request_uuid", "response_uuid"):
+            raise ValueError("observed work is keyed by request or response UUIDs only")
+        pairs.append((kind, _text("identifier", value, MAX_IDENTIFIER)))
+    if not pairs:
+        raise ValueError("observed work needs an identifier")
+    for kind, value in pairs:
+        existing = find_work_by_identifier(conn, scope, value, kind=kind)
+        if existing:
+            return existing[0], False
+    item = WorkItem(
+        _new_id("wk"),
+        _clean_title(title) or f"Work {pairs[0][1]}",
+        "bosworth:resolver",
+        utc_now(),
+    )
+    try:
+        with transaction(conn):
+            conn.execute(
+                "INSERT INTO work_items (work_id, tenant_id, title, created_by_principal,"
+                " created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    item.work_id,
+                    scope.tenant_id,
+                    item.title,
+                    item.created_by_principal,
+                    item.created_at,
+                ),
+            )
+            for kind, value in pairs:
+                conn.execute(
+                    "INSERT INTO work_identifiers (tenant_id, work_id, kind, value)"
+                    " VALUES (?, ?, ?, ?)",
+                    (scope.tenant_id, item.work_id, kind, value),
+                )
+            journal.append_event(
+                conn,
+                scope,
+                event_type="work_seeded",
+                subject_ref=f"work:{item.work_id}",
+                basis=item.work_id,
+                summary={"identifier_kinds": sorted({k for k, _ in pairs}), "by": "resolver"},
+            )
+    except sqlite3.IntegrityError:
+        for _kind, value in pairs:  # registered meanwhile by another call
+            existing = find_work_by_identifier(conn, scope, value)
+            if existing:
+                return existing[0], False
+        raise
+    return item, True
+
+
+def add_observed_identifier(
+    conn: sqlite3.Connection, scope: TenantScope, work_id: str, kind: str, value: str
+) -> bool:
+    """Add an identifier the sources tie to this work. False if already held anywhere."""
+    _require(scope, journal.RECORDING_OPERATIONS)
+    if kind not in ("request_uuid", "response_uuid"):
+        raise ValueError("observed identifiers are request or response UUIDs only")
+    value = _text("identifier", value, MAX_IDENTIFIER)
+    if get_work(conn, scope, work_id) is None:
+        return False
+    cur = conn.execute(
+        "INSERT INTO work_identifiers (tenant_id, work_id, kind, value) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (tenant_id, kind, value) DO NOTHING",
+        (scope.tenant_id, work_id, kind, value),
+    )
+    return cur.rowcount == 1
+
+
 def get_work(conn: sqlite3.Connection, scope: TenantScope, work_id: str) -> WorkItem | None:
     """The work item, or None if absent or in another tenant (same answer)."""
     row = conn.execute(

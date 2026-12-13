@@ -16,6 +16,7 @@ from tests._todoist import (
     EVIL,
     IN,
     OUT,
+    OWNER_UID,
     REQUEST_UUID,
     RESPONSE_UUID,
     TOKEN,
@@ -61,13 +62,42 @@ def test_state_fields_are_exactly_those_the_manifest_declares():
 # --- check ---------------------------------------------------------------------------
 
 
-def test_check_ok_reads_one_project_with_the_token():
+def test_check_ok_reads_the_user_with_the_token():
     fake = FakeTodoist()
-    assert ADAPTER.check(context(fake)).outcome == "ok"
+    result = ADAPTER.check(context(fake))
+    assert result.outcome == "ok"
+    assert result.account_boundary == OWNER_UID  # the owner, for manifest rules
     [request] = fake.requests
-    assert request.url.path == "/api/v1/projects"
-    assert request.url.params["limit"] == "1"
+    assert request.url.path == "/api/v1/user"
     assert request.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize("user", [None, {}, {"id": "../projects"}, {"id": True}, ["x"]])
+def test_check_refuses_an_answer_without_a_user_id(user):
+    fake = FakeTodoist()
+    fake.world["user"] = user
+    assert ADAPTER.check(context(fake)).outcome == "unreachable"
+
+
+def test_check_accepts_a_numeric_user_id():
+    fake = FakeTodoist()
+    fake.world["user"] = {"id": 54321987}
+    assert ADAPTER.check(context(fake)).account_boundary == "54321987"
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "expected"),
+    [
+        ("task", "/app/task/for-claude-brief-6Jf8T0001aaaaaaa", "6Jf8T0001aaaaaaa"),
+        ("task", "/app/task/6Jf8T0001aaaaaaa", "6Jf8T0001aaaaaaa"),
+        ("project", "/app/project/agent-coordination-6Jf8VQXxpwv56VQ7", IN),
+        ("task", "/app/project/agent-coordination-6Jf8VQXxpwv56VQ7", None),
+        ("comment", "/app/task/6Jf8T0001aaaaaaa", None),
+        ("task", "/app/task/../../x", None),
+    ],
+)
+def test_parse_link_returns_the_native_id_for_its_own_kind(kind, path, expected):
+    assert ADAPTER.parse_link(kind, path) == expected
 
 
 @pytest.mark.parametrize(("status", "outcome"), [(401, "unauthorized"), (403, "unauthorized")])

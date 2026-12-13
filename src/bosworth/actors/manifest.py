@@ -17,7 +17,7 @@ Format (YAML, ``schema: 1``)::
     recognises:
       identifiers: [{name: ..., pattern: ..., object: task}]
       links: [{host: app.todoist.com, path: '^/...$', object: task}]
-    objects: {task: {states: [completed, responsible_uid]}}
+    objects: {task: {states: [completed, responsible_uid], stage: coordination}}
     search: {identifiers: [request_uuid], free_text: true, max_results: 20}
     links_out: {task: [description]}
     interventions:
@@ -46,6 +46,10 @@ CREDENTIAL_TYPES: frozenset[str] = frozenset(
     {"personal_api_token", "github_app_installation", "service_account", "test"}
 )
 IDENTIFIER_KINDS: frozenset[str] = frozenset({"request_uuid", "response_uuid", "label"})
+# Where an artifact sits in a work trail (design §7.2).
+STAGES: frozenset[str] = frozenset(
+    {"brief", "research", "findings", "review", "coordination", "engineering", "delivery"}
+)
 
 _ID = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -132,6 +136,7 @@ class ActorManifest:
     identifiers: tuple[IdentifierRule, ...]
     links: tuple[LinkRule, ...]
     objects: dict[str, tuple[str, ...]]
+    stages: dict[str, str]  # object -> default trail stage, where the manifest gives one
     search: Search | None
     links_out: dict[str, tuple[str, ...]]
     interventions: tuple[InterventionRule, ...]
@@ -285,14 +290,17 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
     )
 
     objects: dict[str, tuple[str, ...]] = {}
+    object_stages: dict[str, str] = {}
     obj_raw = top.get("objects")
     if not isinstance(obj_raw, dict) or not obj_raw:
         c.add("objects must be a non-empty mapping")
     else:
         for key, spec in obj_raw.items():
             obj = c.name(key, f"objects.{key}")
-            body = c.mapping(spec, f"objects.{key}", {"states"}, set())
+            body = c.mapping(spec, f"objects.{key}", {"states"}, {"stage"})
             objects[obj] = c.names(body.get("states", []), f"objects.{key}.states")
+            if "stage" in body:
+                object_stages[obj] = c.choice(body["stage"], f"objects.{key}.stage", STAGES)
 
     def known_object(value: Any, where: str) -> str:
         obj = c.name(value, where)
@@ -428,6 +436,7 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
         identifiers=tuple(identifiers),
         links=tuple(links),
         objects=objects,
+        stages=object_stages,
         search=search,
         links_out=links_out,
         interventions=tuple(interventions),

@@ -170,8 +170,9 @@ such a row could never let anyone in.
 connector, URL `https://$TSHOST/bosworth/mcp`, then Connect and sign in with Google.
 In a chat, ask Claude to call Bosworth's `list_capabilities`. Record:
 
-- the tools Claude lists (this build registers two: `list_capabilities`,
-  `get_connection_status`; AT-B4's "five" applies once all tools exist);
+- the tools Claude lists (from PR 7 this build registers four: `list_capabilities`,
+  `get_connection_status`, `find_work`, `get_work_trail`; AT-B4's "five" applies once
+  `assemble_context` exists);
 - the answer (every source reads unavailable until its adapter lands in PR 6 to 9);
 - `$A audit-tail --limit 5`: an `allow` row with issuer `https://$AUTHKIT` and your
   `user_…` subject;
@@ -278,6 +279,11 @@ then `$A --db /var/lib/bosworth/restored.db list-tenants`, then
 - **Everything, now:** `sudo tailscale funnel --https=443 --set-path=/bosworth off`.
 
 ## 5. Sources (from PR 6)
+
+From PR 7, Todoist's check reads `GET /user`, and the connection's account boundary
+becomes the Todoist user ID. That is the "owner" in the Todoist manifest's
+`task_waits_on_owner` rule. Until a check has run, no rule that names the owner fires;
+`find_work` and `get_work_trail` run a check first when one is due (every 5 minutes).
 
 `connect` reads the credential from standard input and seals it with the vault key;
 `disconnect` deletes it. Both are written up with each source's adapter. Rotating the

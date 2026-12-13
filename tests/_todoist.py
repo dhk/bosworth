@@ -65,8 +65,12 @@ def _comment(comment_id: str, task_id: str | None, content: str, project_id: str
     }
 
 
+OWNER_UID = "54321987"  # the account the token belongs to
+
+
 def default_world() -> dict:
     return {
+        "user": {"id": OWNER_UID, "full_name": "Test Owner", "inbox_project_id": "6Jf8INBOX"},
         "projects": {
             IN: {"id": IN, "name": "Agent Coordination", "is_archived": False},
             OUT: {"id": OUT, "name": "Private", "is_archived": False},
@@ -113,6 +117,8 @@ class FakeTodoist:
         path = request.url.path.removeprefix("/api/v1")
         query = {k: v[0] for k, v in parse_qs(request.url.query.decode()).items()}
         parts = path.strip("/").split("/")
+        if parts == ["user"]:
+            return self._one(self.world.get("user"))
         if parts == ["projects"]:
             return self._page(list(self.world["projects"].values()), query)
         if parts[0] == "projects" and len(parts) == 2:

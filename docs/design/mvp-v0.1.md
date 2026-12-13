@@ -172,7 +172,7 @@ Rules for all adapters:
 - **Bounds:** connect and read timeout 10 s per request; at most 2 retries with jittered backoff on 429/5xx only, honouring `Retry-After`; response size cap 2 MB per request; per-tool deadline 25 s, after which the tool returns what it has as a partial result.
 - **Rate limiting:** a per-tenant, per-provider token bucket below each provider's published limits.
 - **Untrusted content:** text fetched from any source is data. It is never interpreted as instructions by Bosworth, and the packet labels quoted strings as source text.
-- **Credential lifecycle:** connect (operator CLI), status check (cheap authenticated call, e.g. GitHub `GET /user`, Todoist projects list, Drive `files.get` on the pilot folder), reconnect, disconnect (delete stored credential, mark connection `revoked`, drop that connection's cached observations from freshness so they show as stale). Expiry dates are tracked and surfaced by `get_connection_status` 14 days ahead.
+- **Credential lifecycle:** connect (operator CLI), status check (cheap authenticated call, e.g. GitHub `GET /user`, Todoist `GET /user` (its `id` is the account boundary, and the "owner" that intervention rules compare with), Drive `files.get` on the pilot folder), reconnect, disconnect (delete stored credential, mark connection `revoked`, drop that connection's cached observations from freshness so they show as stale). Expiry dates are tracked and surfaced by `get_connection_status` 14 days ahead.
 
 ### 6.1 Credential handling
 
@@ -362,6 +362,20 @@ Bosworth never writes an event it did not observe, never infers activity, and ne
 
 Freshness: an observation is `fresh` for 15 minutes, then `stale`; `refresh: "if_stale"` re-fetches stale artifacts. A provider outage marks affected artifacts `unknown`, never absent.
 
+#### As built in PR 7
+
+PR 7 implements 11.1 on Todoist, with fake GitHub and Drive actors in the tests. Where it settles something the text above leaves open, or differs from §7.1 and §7.2, this is what it does:
+
+- **Work found, work registered.** `find_work` on a request or response UUID that a connected source holds, but no work item carries, registers one (`work_seeded` with `by: resolver`, origin `observed`), titled from the brief if there is one. A findings line that names both UUIDs adds the response UUID to the same work item. So `get_work_trail` works without seeding; the owner can still seed through the CLI.
+- **A hit must carry the identifier.** A search hit counts only if the identifier is in its title or among the identifiers its adapter extracted. Anything else a search returns is neither recorded nor attached (AT-D1). Free-text hits are shown as `unregistered_hits` and never recorded.
+- **Routing** recognises UUIDs by every pack's identifier patterns, enabled or not (recognising reads nothing), links by each actor's `recognises.links`, and native IDs by `recognises.identifiers`. The adapter's `parse_link` turns a recognised link into a native ID.
+- **Stages** come from the pack's `stages:` rules (§12), matched against an object's title, or the first line of its text when it has none (a Todoist comment). The stage and the UUIDs the rule names are stored as facts; the text is not. Otherwise an object takes the default `stage` its manifest gives its kind.
+- **Duplicates** are artifacts of the same actor and kind whose titles are at least 90 % alike. They are `conflicting` when they differ on a state field that one of their manifest's intervention rules decides on (for a Todoist task: `completed`, `responsible_uid`), else `candidate`. Neither is ever merged (AT-D2, AT-D4).
+- **Interventions** are the manifests' `interventions` rules, named there (Todoist `task_waits_on_owner`, GitHub `review_requested_from_owner` and `checks_failed`), plus `missing_deliverable`, `reconnect_source` and `stale_source`. `owner` in a rule means the account the connection's last check reported; before a check, no rule that names the owner fires.
+- **Output** adds, per artifact, `title`, `stage` and `current.status` (`ok`, `not_found` or `inaccessible`), and `version.versions` (how many versions are kept). It adds `outside_pack` (links to objects outside the enabled pack, never read). `canonical` is `null` until owner designation exists; `assertions`, `open_loops` and `decisions` are empty until the Drive actor and the assembler (PR 9, PR 10).
+- **`complete`** is also false when the trail has no artifacts, hit the 50-artifact cap, or links outside the pack.
+- **Registry tables** (migration 3): `artifact_versions`, `observations`, `source_status`, `relationships`, `relationship_evidence`, `routing_misses`, all tenant-scoped. Versions are keyed by a hash of what was extracted; the body is never stored.
+
 ### 11.2 Assembly
 
 Deterministic ordering: interventions, current state by stage, open loops and decisions, changes since the last packet for this work item (from `context_assembled` manifests), unresolved questions, then citations. Token estimate is characters ÷ 4; items are dropped from the lowest-priority section first and listed in `excluded` with reason `budget`. Quoted source spans are capped at 300 characters each and labelled as source text.
@@ -384,7 +398,7 @@ A manifest is validated at startup against a schema; an invalid manifest, an ada
 
 ### 12.1 Work packs (decision D17)
 
-A **work pack** (`packs/<pack>.yaml`) names one kind of work and declares what it needs: which actors, plus the identifier conventions that mark that kind of work (for example the coordination protocol's request and response UUIDs and "For X | …" / "From X | …" titles). Actors say how to talk to a service; packs say where this work lives.
+A **work pack** (`packs/<pack>.yaml`) names one kind of work and declares what it needs: which actors, plus the identifier conventions that mark that kind of work (for example the coordination protocol's request and response UUIDs) and its `stages:` rules: title patterns that mark a stage, such as "For X | request UUID" for a brief and "From X | request UUID | response UUID" for findings, whose named groups say which identifier each UUID is. Actors say how to talk to a service; packs say where this work lives.
 
 The exact allowlist values (Drive folder IDs, Todoist project IDs, GitHub repositories) are not in the pack file. The owner sets them per tenant when enabling the pack (`bosworth admin enable-pack --allow ACTOR=VALUE`), and each value is checked against the pattern its actor's manifest declares. This keeps account identifiers out of the public repository and lets one pack serve tenants with different folders and projects. The values are stored in the database (`pack_allowlist`), changed only by the operator, and handed to an adapter through its call context; no allowlist is hard-coded in an adapter (AT-D16 code scan).
 
