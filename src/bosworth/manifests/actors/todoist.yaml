@@ -25,9 +25,9 @@ recognises:
     - {host: app.todoist.com, path: '^/app/task/(?:[a-z0-9_-]*-)?[A-Za-z0-9]{1,40}$', object: task}
     - {host: app.todoist.com, path: '^/app/project/(?:[a-z0-9_-]*-)?[A-Za-z0-9]{1,40}$', object: project}
 objects:
-  project: {states: [name, archived]}
-  task: {states: [completed, due, responsible_uid, section_id, comment_count]}
-  comment: {states: [posted_at]}
+  project: {states: [name, archived], stage: coordination}
+  task: {states: [completed, due, responsible_uid, section_id, comment_count], stage: coordination}
+  comment: {states: [posted_at], stage: coordination}
 search:
   identifiers: [request_uuid, response_uuid]
   free_text: true

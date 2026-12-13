@@ -130,7 +130,7 @@ def test_pack_holds_no_account_ids():
     raw = (MANIFEST_ROOT / "packs" / "agent-coordination.yaml").read_text()
     data = yaml.safe_load(raw)
     assert set(data) == {"schema", "id", "name", "description", "actors", "identifiers",
-                         "title_patterns"}  # fmt: skip
+                         "stages"}  # fmt: skip
     assert load_pack(MANIFEST_ROOT / "packs" / "agent-coordination.yaml").id == data["id"]
 
 

@@ -15,7 +15,9 @@ field names follow Doist's own client, ``todoist-api-python`` 4.0.1.
 
 What it reads:
 
-* ``check``: ``GET /projects?limit=1``. 200 is ``ok``, 401 or 403 ``unauthorized``.
+* ``check``: ``GET /user``. 200 is ``ok`` and gives the account's user ID, which
+  becomes the connection's account boundary; that is how a manifest rule can tell a
+  task whose responsible user is the owner. 401 or 403 is ``unauthorized``.
 * ``search``: active tasks in each project of the tenant's enabled pack, and the
   comments on them, matched on task title, description and comment text (case
   insensitive). Completed tasks are not searched yet: Todoist lists them by project
@@ -57,6 +59,7 @@ _APP_PATH = re.compile(r"^/app/(?:task|project)/(?:[a-z0-9_-]*-)?([A-Za-z0-9]{1,
 # The only paths this adapter may request, relative to API. Write endpoints (POST
 # /tasks, /tasks/{id}/close, DELETE, /sync and so on) are absent by design.
 READ_ENDPOINTS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/user$"),
     re.compile(r"^/projects$"),
     re.compile(r"^/projects/[A-Za-z0-9]{1,40}$"),
     re.compile(r"^/tasks$"),
@@ -184,12 +187,23 @@ class TodoistAdapter:
 
     def check(self, ctx: AdapterContext) -> CheckResult:
         try:
-            self._get(ctx, "/projects", {"limit": "1"})
+            user = self._get(ctx, "/user")
         except SourceError as exc:
             if exc.reason == "unauthorized":
                 return CheckResult("unauthorized")
             return CheckResult("unreachable")
-        return CheckResult("ok")
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if isinstance(user_id, int) and not isinstance(user_id, bool):
+            user_id = str(user_id)
+        if not (isinstance(user_id, str) and _ID.match(user_id)):
+            return CheckResult("unreachable")  # answered, but not as Todoist answers
+        return CheckResult("ok", account_boundary=user_id)
+
+    def parse_link(self, kind: str, path: str) -> str | None:
+        """The native ID in a web-link path the manifest recognises, or ``None``."""
+        if kind not in ("task", "project") or not path.startswith(f"/app/{kind}/"):
+            return None
+        return native_id_from_path(path)
 
     def search(self, ctx: AdapterContext, text: str, *, limit: int = 20) -> SearchResult:
         needle = (text or "").strip().lower()

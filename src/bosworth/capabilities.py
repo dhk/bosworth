@@ -127,7 +127,7 @@ def list_capabilities(
     return {"capabilities": out}
 
 
-def _stale(connection: Connection, now: datetime) -> bool:
+def check_due(connection: Connection, now: datetime) -> bool:
     last = store._parse(connection.last_checked_at)
     return last is None or now - last >= CHECK_INTERVAL
 
@@ -267,7 +267,7 @@ def connection_status(
             actor is not None
             and connection.revoked_at is None
             and actor.adapter is not None
-            and _stale(connection, now)
+            and check_due(connection, now)
             and services.monotonic() < deadline
         ):
             if not store.claim_check(

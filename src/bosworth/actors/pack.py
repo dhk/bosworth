@@ -17,7 +17,13 @@ Format (YAML, ``schema: 1``)::
     actors: [todoist, drive, github]
     identifiers:
       - {kind: request_uuid, pattern: '...'}
-    title_patterns: ['^For [^|]{1,80} \\| ']
+    stages:
+      - {stage: brief, title: '^For [^|]{1,80} \\| (?P<request_uuid>...)'}
+
+``stages`` is the pack's naming convention: an artifact whose title matches ``title``
+is in that stage, and each named group (``request_uuid``, ``response_uuid``) is the
+identifier of that kind the title carries. That is how the resolver tells a brief
+from its findings, and a request UUID from a response UUID, without naming a source.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ import yaml
 from bosworth.actors.manifest import (
     IDENTIFIER_KINDS,
     SCHEMA_VERSION,
+    STAGES,
     ManifestError,
     _Check,
     read_yaml,
@@ -47,13 +54,19 @@ class PackIdentifier:
 
 
 @dataclass(frozen=True, slots=True)
+class StageRule:
+    stage: str
+    title: re.Pattern[str]
+
+
+@dataclass(frozen=True, slots=True)
 class WorkPack:
     id: str
     name: str
     description: str
     actors: tuple[str, ...]
     identifiers: tuple[PackIdentifier, ...]
-    title_patterns: tuple[re.Pattern[str], ...]
+    stages: tuple[StageRule, ...]
 
 
 def parse_pack(data: Any, source: str = "pack") -> WorkPack:
@@ -62,7 +75,7 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
         data,
         "pack",
         required={"schema", "id", "name", "description", "actors"},
-        optional={"identifiers", "title_patterns"},
+        optional={"identifiers", "stages"},
     )
     if top.get("schema") != SCHEMA_VERSION:
         c.add(f"schema must be {SCHEMA_VERSION}")
@@ -78,15 +91,21 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
                 c.regex(body.get("pattern"), f"{where}.pattern"),
             )
         )
-    titles_raw = c.items(top.get("title_patterns"), "title_patterns")
-    titles = tuple(c.regex(p, f"title_patterns[{i}]") for i, p in enumerate(titles_raw))
+    stages: list[StageRule] = []
+    for i, rule in enumerate(c.items(top.get("stages"), "stages")):
+        where = f"stages[{i}]"
+        body = c.mapping(rule, where, {"stage", "title"}, set())
+        title = c.regex(body.get("title"), f"{where}.title")
+        for group in sorted(set(title.groupindex) - IDENTIFIER_KINDS):
+            c.add(f"{where}.title names group {group}, which is not an identifier kind")
+        stages.append(StageRule(c.choice(body.get("stage"), f"{where}.stage", STAGES), title))
     pack = WorkPack(
         id=pack_id,
         name=c.text(top.get("name"), "name", 80),
         description=c.text(top.get("description"), "description"),
         actors=actors,
         identifiers=tuple(identifiers),
-        title_patterns=titles,
+        stages=tuple(stages),
     )
     if c.problems:
         raise ManifestError(source, c.problems)

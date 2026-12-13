@@ -14,6 +14,11 @@ identifiers:
     pattern: '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
   - kind: response_uuid
     pattern: '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
-title_patterns:
-  - '^For [^|]{1,80} \| '
-  - '^From [^|]{1,80} \| '
+# The protocol's titles: a brief is "For <agent> | <request UUID> | ...", findings are
+# "From <agent> | <request UUID> | <response UUID> | ...". Named groups say which
+# identifier each UUID is.
+stages:
+  - stage: brief
+    title: '^For [^|]{1,80} \| (?P<request_uuid>[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?: \||$)'
+  - stage: findings
+    title: '^From [^|]{1,80} \| (?P<request_uuid>[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?: \| (?P<response_uuid>[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))?(?: \||$)'
