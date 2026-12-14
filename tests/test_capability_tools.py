@@ -96,6 +96,7 @@ def test_tools_are_listed_read_only(tw, issuer):
         "get_connection_status",
         "find_work",
         "get_work_trail",
+        "assemble_context",
     }
     for tool in tools:
         assert tool["annotations"] == {"readOnlyHint": True, "openWorldHint": True}
