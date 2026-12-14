@@ -275,14 +275,16 @@ class _Sources:
         if not isinstance(result, SearchResult):
             self.mark(actor.id, "failed")
             return ()
+        objects = tuple(
+            o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
+        )
         if result.partial:
             limited = result.stopped_by == "rate_limited"
             self.mark(actor.id, "rate_limited" if limited else "partial")
-        else:
+        if objects or not result.partial:
+            # It answered with evidence (even if not all of it): the source was read.
             self.read_ok.add(actor.id)
-        return tuple(
-            o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
-        )
+        return objects
 
     def fetch(
         self, actor: Actor, kind: str, native_id: str, link: str | None
@@ -535,11 +537,22 @@ class _Builder:
         self.left_out.add(ref_id)
         return False
 
+    def cap_note(self) -> dict[str, object] | None:
+        """The missing entry that says the artifact cap kept something out, if it did."""
+        if not self.left_out:
+            return None
+        return {
+            "expected": f"{len(self.left_out)} more artifact(s)",
+            "reason": CAP_REASON,
+        }
+
     def _evict(self, item: Artifact) -> None:
         del self.items[item.id]
         self.live.discard(item.id)
         self.left_out.add(item.id)
         self.full = True
+        # The evicted artifact's source is the one whose evidence the trail now lacks.
+        self.sources.mark(item.actor_id, "partial")
 
     def _kept_links(self, obj: SourceObject) -> list[str]:
         """The links in the object that an enabled actor recognises: kept with its
@@ -567,12 +580,9 @@ class _Builder:
             url=obj.link or None,
         )
         when = self._when(actor.id, obj.kind, dict(obj.state))
-        before = len(self.left_out)
-        admitted = self._admit(ref.source_ref_id, obj.kind, when)
-        if len(self.left_out) > before:
+        if not self._admit(ref.source_ref_id, obj.kind, when):
             # Evidence this source returned is being dropped: its answer is not complete.
             self.sources.mark(actor.id, "partial")
-        if not admitted:
             return None
         declared = actor.manifest.objects.get(obj.kind, ())
         stage, named = self._stage_of(obj)
@@ -1153,6 +1163,11 @@ def work_trail(
         )
         if live:
             _refresh(builder, work)
+            cap = builder.cap_note()
+            if cap:
+                # Kept with the resolution: a cached trail lacks the items it left out,
+                # so it must still say why.
+                builder.missing.append(cap)
         elif last is not None:
             # Served from the registry: keep what the last resolution left open.
             for entry in last.missing:
@@ -1261,6 +1276,16 @@ def _refresh(builder: _Builder, work: repository.WorkItem) -> None:
             )  # fmt: skip
 
 
+CAP_REASON = (
+    f"over the artifact limit of {MAX_ARTIFACTS}: the newest comments and the linked items "
+    "were kept"
+)
+
+
+def _is_cap_note(entry: dict[str, object]) -> bool:
+    return entry.get("reason") == CAP_REASON
+
+
 def _trail(
     builder: _Builder,
     work: repository.WorkItem,
@@ -1346,16 +1371,9 @@ def _trail(
                 )
 
     missing = list(builder.missing)
-    if builder.left_out:
-        missing.append(
-            {
-                "expected": f"{len(builder.left_out)} more artifact(s)",
-                "reason": (
-                    f"over the artifact limit of {MAX_ARTIFACTS}: the newest comments and "
-                    "the linked items were kept"
-                ),
-            }
-        )
+    cap = builder.cap_note()
+    if cap and not any(_is_cap_note(m) for m in missing):
+        missing.append(cap)
     # A deleted object keeps its stage in the trail, but does not count as present.
     present = {stages.get(i.id) for i in items if i.status != "not_found"}
     if "brief" in present and "findings" not in present:

@@ -223,13 +223,8 @@ class TodoistAdapter:
             items.add(item)
             return True
 
-        def comments(project_id: str, item: tuple[str, str], task_id: str | None) -> bool:
+        def keep(matching: list[SourceObject], item: tuple[str, str]) -> bool:
             nonlocal partial
-            matching = [
-                c
-                for c in self._comments(ctx, project_id, task_id=task_id)
-                if needle in c.text.lower()
-            ]
             if len(matching) > MAX_COMMENTS_PER_TASK:
                 # Keep the newest: the latest handoff matters most to whoever resumes.
                 partial = True
@@ -239,6 +234,19 @@ class TodoistAdapter:
                 return False
             found.extend(matching)
             return True
+
+        def comments(project_id: str, item: tuple[str, str], task_id: str | None) -> bool:
+            matching: list[SourceObject] = []
+            try:
+                for c in self._comments(ctx, project_id, task_id=task_id):
+                    if needle in c.text.lower():
+                        matching.append(c)
+            except (EgressFailed, _PageLimit):
+                # Cut short: what was already matched is still evidence. Keep it, then
+                # let the handler below report the search as partial.
+                keep(matching, item)
+                raise
+            return keep(matching, item)
 
         try:
             for project_id in sorted(ctx.allowlist):

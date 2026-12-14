@@ -122,6 +122,7 @@ class _Handoff:
     there is none. ``artifact_id`` is the comment's, when one was found."""
 
     outcome: str  # found | none | unreadable | no_comments
+    unread: int = 0  # newer comments that could not be read (found or none)
     actor: str | None = None
     action: str | None = None
     artifact_id: str | None = None
@@ -154,8 +155,12 @@ def _next_action(
     if not newest:
         return _Handoff("no_comments")
     texts = resolver.read_texts(conn, scope, services, [a["artifact_id"] for a in newest])
+    unread = 0
     for a in newest:
         text = texts.get(a["artifact_id"])
+        if text is None:
+            unread += 1  # it may hold the current action: never report absence over it
+            continue
         if not text:
             continue
         for rule in rules:
@@ -164,14 +169,15 @@ def _next_action(
             if actor or action:
                 return _Handoff(
                     "found",
+                    unread=unread,
                     actor=actor.group("value").strip(" *") if actor else None,
                     action=action.group("value").strip(" *") if action else None,
                     artifact_id=a["artifact_id"],
                     url=a["url"],
                     when=_time_of(services, a),
                 )
-    if all(texts.get(a["artifact_id"]) is None for a in newest):
-        return _Handoff("unreadable")
+    if unread:
+        return _Handoff("unreadable", unread=unread)
     return _Handoff("none")
 
 
@@ -184,7 +190,10 @@ def _handoff_lines(handoff: _Handoff) -> Callable[[dict[str, int]], list[str]]:
         if handoff.outcome == "no_comments":
             return ["Next action: none stated; the trail has no dated comments."]
         if handoff.outcome == "unreadable":
-            return ["Next action: could not be read just now."]
+            return [
+                "Next action: could not be read just now"
+                f" ({handoff.unread} of the newest comments could not be read)."
+            ]
         number = cite.get(handoff.artifact_id or "")
         source = f"[{number}]" if number else _quote(handoff.url, 200)
         day = _quote(handoff.when[:10], 10)
@@ -197,6 +206,8 @@ def _handoff_lines(handoff: _Handoff) -> Callable[[dict[str, int]], list[str]]:
             )
         else:
             out.append(f"Next action: not stated in the comment of {day} {source}")
+        if handoff.unread:
+            out[-1] += "; a newer comment could not be read just now"
         return out
 
     return lines

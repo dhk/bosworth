@@ -265,3 +265,130 @@ def test_the_shipped_pack_reads_the_protocol_lines():
     text = "Merged.\nNext actor: Dave reviews PR 13\nNext action: review PR 13. Completion: x"
     assert rule.actor.search(text).group("value").strip() == "Dave reviews PR 13"
     assert rule.action.search(text).group("value").strip() == "review PR 13"
+
+
+# --- Copilot review of PR A (one round) -------------------------------------------------
+
+
+def _many_prs_world(tmp_path, comments: int, prs: int) -> tuple[World, str]:
+    notes = tuple(
+        comment(n, f"Handoff {n} | {REQ}", at(1 + n // 24, n % 24)) for n in range(comments)
+    )
+    linked = tuple(pull_request(number=100 + n) for n in range(prs))
+    task = brief()
+    task["description"] += " " + " ".join(p.link for p in linked)
+    w = World(tmp_path, world_with(task, comments=notes), github=linked)
+    return w, w.work_for(REQ)
+
+
+def test_comments_matched_before_a_listing_is_cut_short_are_kept(monkeypatch):
+    # The task's own text does not carry the identifier; only its comments do. The
+    # listing is cut after its first page: that page's match is still evidence.
+    from bosworth.adapters import todoist
+    from tests._todoist import FakeTodoist, context
+
+    monkeypatch.setattr(todoist, "MAX_PAGES", 1)
+    notes = (comment(1, f"Handoff | {REQ}", at(12)), comment(2, f"Again | {REQ}", at(13)))
+    chore = _task(TASK, IN, "Chore", "no identifier here")
+    fake = FakeTodoist(world=world_with(chore, comments=notes), page_size=1)
+    result = todoist.ADAPTER.search(context(fake), REQ)
+    assert [o.native_id for o in result.objects] == ["6Jf8K0001aaaaaa"]
+    assert result.partial
+
+
+def test_comments_matched_before_the_deadline_are_kept():
+    from bosworth.adapters import todoist
+    from tests._todoist import FakeTodoist, context
+
+    notes = (comment(1, f"Handoff | {REQ}", at(12)), comment(2, f"Again | {REQ}", at(13)))
+    chore = _task(TASK, IN, "Chore", "no identifier here")
+    fake = FakeTodoist(world=world_with(chore, comments=notes), page_size=1)
+    now = [0.0]
+    serve = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/comments") and request.url.params.get("cursor"):
+            now[0] += 100.0  # the second comment page comes back past the deadline
+        return serve(request)
+
+    fake.handler = handler  # type: ignore[method-assign]
+    result = todoist.ADAPTER.search(context(fake, deadline=10.0, clock=lambda: now[0]), REQ)
+    assert [o.native_id for o in result.objects] == ["6Jf8K0001aaaaaa"]
+    assert result.partial and result.stopped_by == "deadline"
+
+
+def unreadable(w: World, *comment_ids: str) -> None:
+    """Fetching these comments one by one fails; listings still work."""
+    serve = w.todoist.handler
+    paths = {f"/api/v1/comments/{c}" for c in comment_ids}
+    w.services = dataclasses.replace(
+        w.services,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(500) if r.url.path in paths else serve(r)
+        ),
+    )
+
+
+def test_no_next_action_is_claimed_when_a_newer_comment_could_not_be_read(tmp_path):
+    w, work_id = next_action_world(
+        tmp_path,
+        comment(1, f"Note | {REQ} | no handoff lines here", at(12)),
+        comment(2, f"Update | {REQ}\nNext action: run the update.", at(13)),
+    )
+    unreadable(w, "6Jf8K0002aaaaaa")
+    packet = assemble(w, work_id)["packet"]
+    assert "none stated" not in packet
+    line = next(x for x in packet.splitlines() if x.startswith("Next action:"))
+    assert "could not be read" in line
+
+
+def test_an_older_next_action_says_a_newer_comment_could_not_be_read(tmp_path):
+    w, work_id = next_action_world(
+        tmp_path,
+        comment(1, f"Update | {REQ}\nNext action: review PR 13.", at(12)),
+        comment(2, f"Update | {REQ}\nNext action: run the update.", at(13)),
+    )
+    unreadable(w, "6Jf8K0002aaaaaa")
+    packet = assemble(w, work_id)["packet"]
+    line = next(x for x in packet.splitlines() if x.startswith("Next action:"))
+    assert '"review PR 13"' in line and "2026-12-12" in line
+    assert "a newer comment could not be read" in line
+
+
+def test_a_search_cut_only_by_the_comment_limit_counts_as_a_good_read(tmp_path):
+    from bosworth.adapters.todoist import MAX_COMMENTS_PER_TASK
+
+    notes = tuple(
+        comment(n, f"Handoff {n} | {REQ}", at(1 + n // 24, n % 24))
+        for n in range(MAX_COMMENTS_PER_TASK + 5)
+    )
+    w = World(tmp_path, world_with(brief(), comments=notes))
+    clock = Clock(w, cost=0.0)
+    todoist = w.registry.actor("todoist")
+    with resolver._Sources(w.conn, w.scope, w.services) as sources:
+        assert sources.search(todoist, REQ)
+        assert sources.status["todoist"] == "partial"
+        clock.t = 1000.0  # past the deadline
+        assert sources.search(todoist, RESP) == ()
+        assert sources.status["todoist"] == "partial"  # not failed: it was read
+
+
+def test_the_cap_marks_the_source_whose_evidence_was_dropped(tmp_path):
+    # A brief, the most comments the trail keeps, and 20 linked PRs: 51 artifacts.
+    # One PR takes the oldest comment's place, so Todoist left evidence out; GitHub
+    # did not.
+    w, work_id = _many_prs_world(tmp_path, resolver.MAX_COMMENTS, 20)
+    trail = w.trail(work_id, refresh="always")
+    assert trail["sources"]["github"] == "ok"
+    assert trail["sources"]["todoist"] == "partial"
+    assert sum(1 for n in by_native(trail) if n.startswith(f"{REPO}#1")) == 20
+
+
+def test_the_cap_explanation_is_kept_with_the_resolution(tmp_path):
+    w, work_id = _many_prs_world(tmp_path, 0, resolver.MAX_ARTIFACTS + 5)
+    live = w.trail(work_id, refresh="always")
+    assert [m for m in live["missing"] if "artifact limit" in str(m["reason"])]
+    cached = w.trail(work_id, refresh="never")
+    caps = [m for m in cached["missing"] if "artifact limit" in str(m["reason"])]
+    assert len(caps) == 1 and caps[0]["expected"].endswith("more artifact(s)")
+    assert cached["complete"] is False
