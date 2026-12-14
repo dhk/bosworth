@@ -319,6 +319,21 @@ $A list-connections --tenant "$TENANT"
 
 `connect` prints `cn_…<TAB>connected`, or `credential refused: …` naming the wrong part. Then ask Bosworth for `get_connection_status`: GitHub should show `ok` with your login as the account. `unauthorized` means the key, the app ID or the installation ID does not match, or the installation is suspended.
 
+### Google Drive (from PR 9)
+
+Make the service account first: issue [#27](https://github.com/dhk/bosworth/issues/27) has the steps. You need its JSON key copied to lobster as `/tmp/drive-sa.json` (mode 600), and the ID of the one folder shared with it as Viewer. The folder ID is not secret but stays out of the repository; the key is secret, so it goes in on standard input and never in a command argument.
+
+```sh
+$A connect --tenant "$TENANT" --actor drive < /tmp/drive-sa.json
+shred -u /tmp/drive-sa.json
+$A enable-pack --tenant "$TENANT" --pack agent-coordination --allow drive=FOLDER_ID
+$A list-packs --tenant "$TENANT"          # todoist= and github= values are still there
+```
+
+`connect` prints `cn_…<TAB>connected`, or `credential refused: …` naming the wrong part of the key file. Then ask Bosworth for `get_connection_status`: Google Drive should show `ok` with the service account's address as the account. `unauthorized` means Google refused the key (deleted or disabled), the Drive API is not enabled on the project, or the folder is not shared with the service account. Bosworth reads only the folder's direct children: files in subfolders are not seen.
+
+To rotate the key: make a new key in Google Cloud, run `connect` again with it, then delete the old key there.
+
 ## Funnel on its own port
 
 If port 443 cannot be shared, publish Bosworth alone on 8443 or 10000, at the root:

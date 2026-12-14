@@ -164,6 +164,8 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
     # GitHub may mint tokens of other lengths and characters (stateless tokens).
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_.-]{20,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    # Google OAuth access tokens (the Drive actor's one-hour tokens).
+    re.compile(r"\bya29\.[A-Za-z0-9._-]{20,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"),
     # Todoist tokens are 40 hex characters. So are commit SHAs, which are redacted
     # from logs too; the store keeps them, logs do not need them.

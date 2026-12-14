@@ -41,12 +41,11 @@ def test_shipped_manifests_and_pack_load():
     }
 
 
-def test_shipped_adapters_are_todoist_and_github_so_far():
-    # Todoist arrived in PR 6 and GitHub in PR 8; Drive arrives in PR 9 and until then
-    # is honestly unavailable.
+def test_every_shipped_actor_has_its_adapter():
+    # Todoist arrived in PR 6, GitHub in PR 8 and Drive in PR 9.
     registry = load_registry()
     with_adapter = {a.id for a in registry.actors.values() if a.adapter is not None}
-    assert with_adapter == {"todoist", "github"}
+    assert with_adapter == {"todoist", "github", "drive"}
 
 
 def test_every_shipped_capability_is_read_only():
