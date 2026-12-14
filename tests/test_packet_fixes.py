@@ -190,17 +190,21 @@ def test_the_packet_reports_the_newest_cited_next_action(tmp_path):
     )
     result = assemble(w, work_id)
     packet = result["packet"]
-    assert "run the update" in packet
-    assert "review PR 13" not in packet
-    line = next(x for x in packet.splitlines() if x.startswith("Next action:"))
+    lines = packet.splitlines()
+    line = next(x for x in lines if x.startswith("Next action:"))
     assert '"run the update"' in line and "2026-12-13" in line
+    assert "review PR 13" not in line
+    # The cited comment is the one the next action came from: listed first in the
+    # trail, and its number is the comments' task link (numbers are per URL since PR B).
     cite = int(line.split("[")[1].split("]")[0])
-    cited = result["included"][cite - 1]
+    sources = lines[lines.index("Sources:") + 1 :]
+    assert sources[cite - 1] == f"[{cite}] https://app.todoist.com/app/task/{TASK}"
+    cited = result["included"][0]
     assert (
         by_native(w.trail(work_id, refresh="never"))["6Jf8K0002aaaaaa"]["artifact_id"]
         == (cited["artifact_id"])
     )
-    assert any(x.startswith("Next actor:") and '"DHK"' in x for x in packet.splitlines())
+    assert any(x.startswith("Next actor:") and '"DHK"' in x for x in lines)
 
 
 def test_the_next_action_reads_markdown_and_same_line_forms(tmp_path):

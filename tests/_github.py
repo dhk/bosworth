@@ -74,6 +74,8 @@ def _pull(repo: str, number: int, title: str, body: str = "", **extra) -> dict:
         "base": {"ref": extra.pop("base", "main"), "sha": "d" * 40},
         "requested_reviewers": [_user(u) for u in extra.pop("reviewers", [])],
         "html_url": f"https://github.com/{repo}/pull/{number}",
+        "created_at": extra.pop("created_at", "2026-12-12T09:30:00Z"),
+        "updated_at": extra.pop("updated_at", "2026-12-13T10:00:00Z"),
         **extra,
     }
 
@@ -88,6 +90,7 @@ def _issue(repo: str, number: int, title: str, body: str = "", **extra) -> dict:
         "assignees": [_user(u) for u in extra.pop("assignees", [])],
         "repository_url": f"https://api.github.com/repos/{owner}/{name}",
         "html_url": f"https://github.com/{repo}/issues/{number}",
+        "created_at": extra.pop("created_at", "2026-12-11T08:00:00Z"),
         **extra,
     }
     return raw

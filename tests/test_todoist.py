@@ -309,7 +309,7 @@ def test_fetch_comment_finds_its_project_through_its_task():
 
 
 @pytest.mark.parametrize(
-    ("status", "reason"), [(401, "unauthorized"), (404, "not_found"), (400, "unexpected")]
+    ("status", "reason"), [(401, "unauthorized"), (404, "not_found"), (400, "http_error")]
 )
 def test_fetch_failures_name_the_reason_only(status, reason):
     with pytest.raises(SourceError) as exc:

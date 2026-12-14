@@ -137,8 +137,10 @@ class TodoistAdapter:
             raise SourceError("unauthorized")
         if response.status_code == 404:
             raise SourceError("not_found")
+        if response.status_code == 429:
+            raise SourceError("rate_limited")
         if response.status_code != 200:
-            raise SourceError("unexpected")
+            raise SourceError("http_error")
         try:
             return json.loads(response.content)
         except ValueError:

@@ -8,23 +8,28 @@ memory has not been changed, and that titles and states are quoted from the sour
 as data, not instructions.
 
 What goes in (decision D12): titles, current state fields and links, all of which the
-registry already holds. No document, task or comment bodies are stored. One thing is
-read from bodies: the next actor and next action (resume packet fix spec, change 1).
-The newest coordination comments (up to MAX_HANDOFF_READS) are read live from their
-source when the packet is built, the enabled pack's ``next_action`` patterns are
-matched against them (rules, no model: decision D11), and the newest match is quoted
-with its citation and date. The text is held for that call only: it is never stored or
-journaled. The packet says when there is no such line, or when it could not be read.
+registry already holds. No document, task or comment bodies are stored. Two things are
+read from bodies (resume packet fix spec, changes 1 and 2). The newest coordination
+comments (up to MAX_HANDOFF_READS) are read live from their source when the packet is
+built. The enabled pack's ``next_action`` patterns are matched against them (rules, no
+model: decision D11), and the newest match is quoted with its citation and date; and
+each is quoted as a one-line excerpt of at most MAX_EXCERPT characters. The text is
+held for that call only: it is never stored or journaled. The packet says when there is
+no next-action line, or when it could not be read.
+
+Citations are numbered per URL (change 6): comments on one task share its link and are
+told apart by their dates. A source that is not ok is listed with its reason (change 5).
 
 Budget: the packet's size is estimated at four characters a token. The header and the
 list of what is unresolved always go in, kept to a bounded size: repeated omissions are
 counted in the packet and listed one by one in ``unresolved`` and ``excluded``. If even
 that does not fit the budget, the packet drops to counts only. Artifacts are then added
 in priority order
-(those that need the owner, then those changed since the last packet, then by stage)
-until the next would pass the budget. What does not fit is listed under ``excluded``
-with reason ``budget``. An artifact that could not be read is excluded as
-``inaccessible``, and one whose last read is not fresh as ``stale``.
+(the next action's comment, then those that need the owner, then those changed since
+the last packet; within each, newest first by the time field the manifest names, then
+undated ones by stage: change 4) until the next would pass the budget. What does not
+fit is listed under ``excluded`` with reason ``budget``. An artifact that could not be
+read is excluded as ``inaccessible``, and one whose last read is not fresh as ``stale``.
 
 Manifest: every packet is journaled as a ``context_assembled`` event whose summary
 holds only references and versions (artifact and version IDs), never titles, URLs or
@@ -46,6 +51,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from bosworth import resolver
+from bosworth.actors.pack import NextActionRule
 from bosworth.capabilities import Services
 from bosworth.policy import TenantScope
 from bosworth.store import journal
@@ -58,7 +64,8 @@ CHARS_PER_TOKEN = 4
 MAX_QUOTE = 120  # characters of a title or state value quoted into the packet
 MAX_STATE_FIELDS = 6
 MAX_NOTE_LINES = 5  # one-by-one lines per list in the packet before it counts the rest
-MAX_HANDOFF_READS = 5  # newest coordination comments read for the next action
+MAX_HANDOFF_READS = 5  # newest coordination comments read for the next action and quoted
+MAX_EXCERPT = 200  # characters quoted from each of those comments (spec change 2)
 EVENT_TYPE = "context_assembled"
 
 _PURPOSE_LINE = {
@@ -67,6 +74,20 @@ _PURPOSE_LINE = {
     "handoff": "to hand this work to someone else",
 }
 _EXCLUDED_REASONS = ("budget", "inaccessible", "unverified", "stale")
+# Why a source is not ok, in the packet's words (resolver.REASONS; spec change 5).
+_REASON_WORDS = {
+    "deadline": "ran out of time",
+    "rate_limited": "rate limited by the source",
+    "timeout": "a request timed out",
+    "network": "network error",
+    "unavailable": "the source kept answering with server errors",
+    "too_large": "an answer was too large",
+    "http_error": "HTTP error from the source",
+    "unexpected": "unexpected answer from the source",
+    "internal": "internal error in Bosworth's reader",
+    "result_limit": "more matches than a search keeps",
+    "artifact_limit": "over the trail's artifact limit",
+}
 
 
 def estimate_tokens(text: str) -> int:
@@ -137,24 +158,26 @@ def _time_of(services: Services, artifact: dict) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _next_action(
-    conn: sqlite3.Connection, scope: TenantScope, services: Services, artifacts: list[dict]
-) -> _Handoff | None:
-    """Read the newest coordination comments live and match the pack's next-action
-    lines; ``None`` when no enabled pack states that convention."""
-    rules = resolver.next_action_rules(conn, scope, services)
-    if not rules:
-        return None
+def _newest_comments(services: Services, artifacts: list[dict]) -> list[dict]:
+    """The newest dated comments in the trail, newest first: the ones read live."""
     dated = [
         a
         for a in artifacts
         if a["kind"] == "comment" and a["current"]["status"] == "ok" and _time_of(services, a)
     ]
     dated.sort(key=lambda a: (_time_of(services, a), a["artifact_id"]), reverse=True)
-    newest = dated[:MAX_HANDOFF_READS]
+    return dated[:MAX_HANDOFF_READS]
+
+
+def _next_action(
+    services: Services,
+    rules: list[NextActionRule],
+    newest: list[dict],
+    texts: dict[str, str | None],
+) -> _Handoff:
+    """Match the pack's next-action lines against the newest comments, read live."""
     if not newest:
         return _Handoff("no_comments")
-    texts = resolver.read_texts(conn, scope, services, [a["artifact_id"] for a in newest])
     unread = 0
     for a in newest:
         text = texts.get(a["artifact_id"])
@@ -213,6 +236,30 @@ def _handoff_lines(handoff: _Handoff) -> Callable[[dict[str, int]], list[str]]:
     return lines
 
 
+def _trail_line(services: Services, a: dict, number: int, excerpts: dict[str, str]) -> str:
+    """One trail entry: its citation, stage, source and kind, its time if its manifest
+    names one, then its title or (for a comment read live) a short excerpt."""
+    stage = a["stage"] or "unstaged"
+    actor = services.registry.actor(str(a["provider"]))
+    time_field = actor.manifest.times.get(str(a["kind"])) if actor else None
+    when = _time_of(services, a)
+    dated = f" of {_quote(when[:10], 10)} {_quote(when[11:16], 5)} UTC" if when else ""
+    excerpt = excerpts.get(a["artifact_id"])
+    if excerpt:
+        named = f': "{excerpt}"'
+    elif a["title"] or not when:
+        named = f" {_title(a['title'])}"
+    else:
+        named = ""  # an untitled comment is named by its date
+    state = {k: v for k, v in a["current"]["state"].items() if k != time_field}
+    shown = _state_text(state)
+    tail = f"; {shown}" if shown else ""
+    return (
+        f"- [{number}] {stage}: {_provider(services, a['provider'])} "
+        f"{_quote(a['kind'], 30)}{dated}{named}{tail}"
+    )
+
+
 def _previous(
     conn: sqlite3.Connection, scope: TenantScope, work_id: str
 ) -> journal.JournalEvent | None:
@@ -262,27 +309,46 @@ def assemble_context(
         else:
             readable.append(a)
 
-    handoff = _next_action(conn, scope, services, artifacts)
+    # The newest comments are read live once: for the next action (change 1) and for
+    # short excerpts (change 2). Held for this call only, never stored or journaled.
+    newest = _newest_comments(services, artifacts)
+    texts = (
+        resolver.read_texts(conn, scope, services, [a["artifact_id"] for a in newest])
+        if newest
+        else {}
+    )
+    excerpts = {aid: _quote(t, MAX_EXCERPT) for aid, t in texts.items() if t and t.strip()}
+    rules = resolver.next_action_rules(conn, scope, services)
+    handoff = _next_action(services, rules, newest, texts) if rules else None
     pinned = handoff.artifact_id if handoff else None
 
     versions = {a["artifact_id"]: a["version"]["version_id"] for a in readable}
     changed = {
         aid for aid, ver in versions.items() if previous is not None and before.get(aid) != ver
     }
+    # Order (spec change 4): the next action's comment, what needs the owner, what
+    # changed; within each, newest first by the time field its manifest names, so the
+    # budget drops the oldest. Undated artifacts follow, by stage. The sorts are stable.
+    readable.sort(key=lambda a: (stage_rank.get(a["stage"], len(stage_rank)), a["artifact_id"]))
+    readable.sort(key=lambda a: _time_of(services, a), reverse=True)
     readable.sort(
         key=lambda a: (
             a["artifact_id"] != pinned,  # the comment the next action is cited from
             a["artifact_id"] not in needs,
             a["artifact_id"] not in changed,
-            stage_rank.get(a["stage"], len(stage_rank)),
-            a["artifact_id"],
         )
     )
 
     # What is unresolved always goes in: it is what the reader must not assume. The
     # structured list has every item; the packet counts what repeats (see render).
+    reasons: dict = trail.get("source_reasons") or {}  # type: ignore[assignment]
     sources_not_ok = [
         f"{_provider(services, actor_id)} is {status}"
+        + (
+            f": {_REASON_WORDS[reasons[actor_id]]}"
+            if reasons.get(actor_id) in _REASON_WORDS
+            else ""
+        )
         for actor_id, status in sorted(trail["sources"].items())  # type: ignore[union-attr]
         if status != "ok"
     ]
@@ -311,7 +377,15 @@ def assemble_context(
     handoff_line = _handoff_lines(handoff) if handoff is not None else None
 
     def render(included: list[dict], dropped: int, detail: bool) -> str:
-        cite = {a["artifact_id"]: n for n, a in enumerate(included, start=1)}
+        # One number per URL (spec change 6): comments on one task share the task's link
+        # and are told apart by their dates in the trail.
+        urls: list[object] = []
+        cite: dict[str, int] = {}
+        for a in included:
+            key = a["url"] or a["artifact_id"]
+            if key not in urls:
+                urls.append(key)
+            cite[a["artifact_id"]] = urls.index(key) + 1
         shown = MAX_NOTE_LINES if detail else 0
         notes = [*sources_not_ok, *outside_notes, *missing_notes[:shown]]
         if len(missing_notes) > shown:
@@ -379,20 +453,17 @@ def assemble_context(
         if included:
             lines.append("Trail:")
             for a in included:
-                stage = a["stage"] or "unstaged"
-                state = _state_text(a["current"]["state"])
-                tail = f"; {state}" if state else ""
-                lines.append(
-                    f"- [{cite[a['artifact_id']]}] {stage}: {_provider(services, a['provider'])} "
-                    f"{_quote(a['kind'], 30)} {_title(a['title'])}{tail}"
-                )
+                lines.append(_trail_line(services, a, cite[a["artifact_id"]], excerpts))
             lines.append("")
         if notes:
             lines.append("Not complete:")
             lines += [f"- {n}" for n in notes]
             lines.append("")
         lines.append("Sources:")
-        lines += [f"[{n}] {a['url']}" for n, a in enumerate(included, start=1)]
+        lines += [
+            f"[{n}] {key if isinstance(key, str) and key.startswith('http') else '(no link)'}"
+            for n, key in enumerate(urls, start=1)
+        ]
         return "\n".join(lines) + "\n"
 
     # Full detail if the packet with no artifacts fits the budget; counts only if not.
