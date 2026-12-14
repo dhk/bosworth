@@ -266,6 +266,14 @@ Output: `{ packet: string, manifest_id: "evt_…", included: [ {artifact_id, ver
 
 The packet is plain text with numbered citations to source URLs. It contains no credential, no content from another tenant and no persisted document bodies (§10). It states that the receiving model's native memory has not been changed. The manifest (references and revisions, not content) is journaled.
 
+#### As built in PR 10 (assembler)
+
+- The packet is built from the work trail (§7.2, `if_stale`), so it quotes only what the registry already holds: titles, a few state fields and links. No body or excerpt is read or kept (D12). Quoted text is put on one line with control and bidirectional characters removed, and the packet says that quoted text is data, not instructions.
+- Order: items that need the user first, then items changed since the last packet, then by stage, then by id. Artifacts are added while the estimate (4 characters per token) stays within `budget_tokens`; the rest are excluded with reason `budget` and named in `unresolved`.
+- An artifact whose current read is not `ok` is excluded as `inaccessible`; one whose freshness is not `fresh` is excluded as `stale`. `unverified` is not produced yet.
+- The manifest is a `context_assembled` journal event on the work id. Its summary holds artifact and version ids only, plus the purpose, budget, estimate and time. The next packet compares versions with it and lists each changed artifact with its new version id (AT-E2). The output adds `changes: [{artifact_id, version_id, previous_version_id}]`.
+- `purpose` only changes the opening line in v0.1. `manifest_id` is the journal event id (`ev_…`, not `evt_…`). Unknown work, and work in another tenant, read the same: access denied.
+
 ### 7.4 `list_capabilities` [capabilities:read]
 
 Input: `{ intent?: string (≤200 chars), tenant_id?: string }`
@@ -387,7 +395,7 @@ PR 7 implements 11.1 on Todoist, with fake GitHub and Drive actors in the tests.
 - **Stages** come from the pack's `stages:` rules (§12), matched against an object's title, or the first line of its text when it has none (a Todoist comment). The stage and the UUIDs the rule names are stored as facts; the text is not. Otherwise an object takes the default `stage` its manifest gives its kind.
 - **Duplicates** are artifacts of the same actor and kind whose titles are at least 90 % alike. They are `conflicting` when they differ on a state field that one of their manifest's intervention rules decides on (for a Todoist task: `completed`, `responsible_uid`), else `candidate`. Neither is ever merged (AT-D2, AT-D4).
 - **Interventions** are the manifests' `interventions` rules, named there (Todoist `task_waits_on_owner`, GitHub `review_requested_from_owner` and `checks_failed`), plus `missing_deliverable`, `reconnect_source` and `stale_source`. `owner` in a rule means the account the connection's last check reported; before a check, no rule that names the owner fires.
-- **Output** adds, per artifact, `title`, `stage` and `current.status` (`ok`, `not_found` or `inaccessible`), and `version.versions` (how many versions are kept). It adds `outside_pack` (links to objects outside the enabled pack, never read). `canonical` is `null` until owner designation exists; `assertions`, `open_loops` and `decisions` are empty until the Drive actor and the assembler (PR 9, PR 10).
+- **Output** adds, per artifact, `title`, `stage` and `current.status` (`ok`, `not_found` or `inaccessible`), and `version.versions` (how many versions are kept). It adds `outside_pack` (links to objects outside the enabled pack, never read). `canonical` is `null` until owner designation exists; `assertions`, `open_loops` and `decisions` are empty until the Drive actor (PR 9); the assembler (PR 10) does not fill them.
 - **`complete`** is also false when the trail has no artifacts, hit the 50-artifact cap (cached reads included), or links outside the pack.
 - **Freshness of the trail, not just its artifacts.** `if_stale` resolves live unless the work's trail was itself resolved live in the last 15 minutes and every artifact is fresh; `find_work` reading the artifacts does not count. A cached trail keeps what the last live resolution left open (missing links, links outside the pack, an incomplete result).
 - **Outages persist.** A read that fails in an outage is stored as `unavailable`, so the artifact stays `unknown`, and `if_stale` reads it again, until a good read. A deleted findings comment keeps its stage in the trail but no longer counts as findings, so `missing_deliverable` returns.

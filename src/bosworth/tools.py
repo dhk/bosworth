@@ -1,5 +1,6 @@
 """The MCP tools: ``list_capabilities`` and ``get_connection_status`` (PR 4),
-``find_work`` and ``get_work_trail`` (PR 7, design §7.1 and §7.2).
+``find_work`` and ``get_work_trail`` (PR 7, design §7.1 and §7.2), and
+``assemble_context`` (PR 10, design §7.3).
 
 Every call: identity from the verified token only, ``authorize`` against live
 membership (one audit event per decision, which also checks ``tenant_id``), then
@@ -26,12 +27,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from bosworth import capabilities, resolver
+from bosworth import assembler, capabilities, resolver
 from bosworth.audit import SqliteAuditSink
 from bosworth.capabilities import MAX_INTENT, Services
 from bosworth.policy import (
     CAPABILITIES_READ,
     CONNECTIONS_READ,
+    CONTEXT_ASSEMBLE,
     WORK_READ,
     AccessDenied,
     InvalidArgument,
@@ -209,4 +211,45 @@ def register_tools(server: MCPServer, services: Services) -> None:
 
         return await anyio.to_thread.run_sync(
             lambda: _run(services, principal, tenant_id, WORK_READ, work)
+        )
+
+    @server.tool(
+        name="assemble_context",
+        title="Assemble context",
+        description=(
+            "Build a cited, budgeted text packet for picking a work item back up "
+            "(purpose resume, review or handoff; budget_tokens 500 to 8000, default 2000). "
+            "It lists what changed since the last packet, what needs you, the trail with "
+            "numbered source links, and what is unresolved. It does not change your "
+            "native memory."
+        ),
+        annotations=READ_ONLY,
+    )
+    async def assemble_context(
+        work_id: str,
+        purpose: str = "resume",
+        budget_tokens: int = assembler.DEFAULT_BUDGET,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        principal = _principal()
+
+        def work(conn: Any, scope: TenantScope) -> dict[str, Any]:
+            wanted = _text_arg("work_id", work_id, MAX_WORK_ID)
+            if not wanted:
+                raise InvalidArgument("work_id")
+            if purpose not in assembler.PURPOSES:
+                raise InvalidArgument("purpose")
+            if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int):
+                raise InvalidArgument("budget_tokens")
+            if not assembler.MIN_BUDGET <= budget_tokens <= assembler.MAX_BUDGET:
+                raise InvalidArgument("budget_tokens")
+            result = assembler.assemble_context(
+                conn, scope, services, wanted, purpose, budget_tokens
+            )
+            if result is None:
+                raise AccessDenied  # absent and other-tenant IDs read the same
+            return result
+
+        return await anyio.to_thread.run_sync(
+            lambda: _run(services, principal, tenant_id, CONTEXT_ASSEMBLE, work)
         )

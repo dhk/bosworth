@@ -70,6 +70,41 @@ def test_get_work_trail_rejects_bad_input(tw, issuer, args, field):
     assert tool_error(result).endswith(f"invalid_argument: {field}")
 
 
+@pytest.mark.parametrize(
+    ("args", "field"),
+    [
+        ({"work_id": ""}, "work_id"),
+        ({"work_id": "w" * 65}, "work_id"),
+        ({"work_id": "wk_1", "purpose": "summary"}, "purpose"),
+        ({"work_id": "wk_1", "budget_tokens": 499}, "budget_tokens"),
+        ({"work_id": "wk_1", "budget_tokens": 8001}, "budget_tokens"),
+        ({"work_id": "wk_1", "budget_tokens": True}, "budget_tokens"),
+    ],
+)
+def test_assemble_context_rejects_bad_input(tw, issuer, args, field):
+    result = call_tool(tw.client, issuer.token(), "assemble_context", args)
+    assert tool_error(result).endswith(f"invalid_argument: {field}")
+
+
+def test_assemble_context_returns_a_packet(tw, issuer):
+    work_id = seed(tw, tw.tenant_a)
+    result = call_tool(tw.client, issuer.token(), "assemble_context", {"work_id": work_id})
+    assert tool_error(result) is None, result
+    packet = result["structuredContent"]
+    assert packet["packet"].startswith("Bosworth context packet for resume")
+    assert packet["manifest_id"].startswith("ev_")
+    assert packet["token_estimate"] <= 2000
+
+
+def test_assemble_context_on_unknown_or_other_tenant_work_reads_the_same(tw, issuer):
+    theirs = seed(tw, tw.tenant_a)
+    other = issuer.token(sub=OTHER)
+    absent = call_tool(tw.client, other, "assemble_context", {"work_id": "wk_nope"})
+    foreign = call_tool(tw.client, other, "assemble_context", {"work_id": theirs})
+    assert tool_error(absent).endswith("access denied")
+    assert tool_error(foreign).endswith("access denied")
+
+
 def test_find_work_returns_seeded_work(tw, issuer):
     work_id = seed(tw, tw.tenant_a)
     result = call_tool(tw.client, issuer.token(), "find_work", {"query": f"status of {REQ}?"})

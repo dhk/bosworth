@@ -195,3 +195,27 @@ def list_events(
         )
         for row in conn.execute(sql, params)
     ]
+
+
+def latest_event(
+    conn: sqlite3.Connection, scope: TenantScope, *, subject_ref: str, event_type: str
+) -> JournalEvent | None:
+    """The newest event of one type for one subject in this tenant, if any."""
+    row = conn.execute(
+        "SELECT event_id, type, subject_ref, origin, actor, summary_json, occurred_at,"
+        " recorded_at FROM journal_events WHERE tenant_id = ? AND subject_ref = ? AND type = ?"
+        " ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+        (scope.tenant_id, subject_ref, event_type),
+    ).fetchone()
+    if row is None:
+        return None
+    return JournalEvent(
+        event_id=row["event_id"],
+        type=row["type"],
+        subject_ref=row["subject_ref"],
+        origin=row["origin"],
+        actor=row["actor"],
+        summary=json.loads(row["summary_json"]),
+        occurred_at=row["occurred_at"],
+        recorded_at=row["recorded_at"],
+    )
