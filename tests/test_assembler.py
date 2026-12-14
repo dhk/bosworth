@@ -203,13 +203,20 @@ def test_another_tenants_work_is_not_assembled(tmp_path):
 
 
 def fifty_artifact_world(tmp_path) -> tuple[World, str, dict]:
-    """The largest trail the resolver keeps: a brief and 49 handoff comments."""
+    """The largest trail the resolver keeps: a brief, the most handoff comments it keeps
+    and the pull requests the brief links to, up to the artifact cap."""
     handoffs = tuple(
         _comment(f"6Jf8H{n:04d}aaaaaa", "6Jf8B0001aaaaaaa", f"Handoff note {n} | {REQ}")
-        for n in range(resolver.MAX_ARTIFACTS - 1)
+        for n in range(resolver.MAX_COMMENTS)
     )
-    todoist = world_with(brief(), comments=handoffs)
-    w = World(tmp_path, todoist)
+    prs = tuple(
+        pull_request(number=100 + n)
+        for n in range(resolver.MAX_ARTIFACTS - resolver.MAX_COMMENTS - 1)
+    )
+    task = brief()
+    task["description"] += " " + " ".join(p.link for p in prs)
+    todoist = world_with(task, comments=handoffs)
+    w = World(tmp_path, todoist, github=prs)
     return w, w.work_for(REQ), todoist
 
 
@@ -242,6 +249,7 @@ def test_the_smallest_budget_holds_however_much_is_unresolved(tmp_path):
     w, work_id, todoist = fifty_artifact_world(tmp_path)
     w.trail(work_id, refresh="always")
     todoist["comments"].clear()  # every handoff comment is deleted
+    w.github.objects.clear()  # and every linked pull request
     w.now += resolver.FRESH_FOR + timedelta(minutes=1)
     result = assemble(w, work_id, budget_tokens=assembler.MIN_BUDGET)
     assert result["token_estimate"] <= assembler.MIN_BUDGET

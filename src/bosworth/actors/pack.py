@@ -19,6 +19,9 @@ Format (YAML, ``schema: 1``)::
       - {kind: request_uuid, pattern: '...'}
     stages:
       - {stage: brief, title: '^For [^|]{1,80} \\| (?P<request_uuid>...)'}
+    next_action:                     # optional
+      actor: '(?im)\\bnext actor:\\s*(?P<value>...)'
+      action: '(?im)\\bnext action:\\s*(?P<value>...)'
 
 ``stages`` is the pack's naming convention: an artifact whose title matches ``title``
 is in that stage, and each named group (``request_uuid``, ``response_uuid``) is the
@@ -60,6 +63,16 @@ class StageRule:
 
 
 @dataclass(frozen=True, slots=True)
+class NextActionRule:
+    """How the pack's handoff comments name who acts next and what they do. Each
+    pattern's ``value`` group is the text quoted into a packet (decision D11: rules,
+    no model)."""
+
+    actor: re.Pattern[str]
+    action: re.Pattern[str]
+
+
+@dataclass(frozen=True, slots=True)
 class WorkPack:
     id: str
     name: str
@@ -67,6 +80,7 @@ class WorkPack:
     actors: tuple[str, ...]
     identifiers: tuple[PackIdentifier, ...]
     stages: tuple[StageRule, ...]
+    next_action: NextActionRule | None = None
 
 
 def parse_pack(data: Any, source: str = "pack") -> WorkPack:
@@ -75,7 +89,7 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
         data,
         "pack",
         required={"schema", "id", "name", "description", "actors"},
-        optional={"identifiers", "stages"},
+        optional={"identifiers", "stages", "next_action"},
     )
     if top.get("schema") != SCHEMA_VERSION:
         c.add(f"schema must be {SCHEMA_VERSION}")
@@ -99,6 +113,16 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
         for group in sorted(set(title.groupindex) - IDENTIFIER_KINDS):
             c.add(f"{where}.title names group {group}, which is not an identifier kind")
         stages.append(StageRule(c.choice(body.get("stage"), f"{where}.stage", STAGES), title))
+    next_action: NextActionRule | None = None
+    if "next_action" in top:
+        body = c.mapping(top["next_action"], "next_action", {"actor", "action"}, set())
+        patterns = {}
+        for key in ("actor", "action"):
+            pattern = c.regex(body.get(key), f"next_action.{key}")
+            if "value" not in pattern.groupindex:
+                c.add(f"next_action.{key} must have a group named value")
+            patterns[key] = pattern
+        next_action = NextActionRule(patterns["actor"], patterns["action"])
     pack = WorkPack(
         id=pack_id,
         name=c.text(top.get("name"), "name", 80),
@@ -106,6 +130,7 @@ def parse_pack(data: Any, source: str = "pack") -> WorkPack:
         actors=actors,
         identifiers=tuple(identifiers),
         stages=tuple(stages),
+        next_action=next_action,
     )
     if c.problems:
         raise ManifestError(source, c.problems)

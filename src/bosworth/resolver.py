@@ -50,7 +50,7 @@ from bosworth.actors.contract import (
     SourceObject,
 )
 from bosworth.actors.egress import EgressFailed
-from bosworth.actors.pack import StageRule, WorkPack
+from bosworth.actors.pack import NextActionRule, StageRule, WorkPack
 from bosworth.actors.registry import Actor
 from bosworth.capabilities import (
     CHECK_INTERVAL,
@@ -71,6 +71,12 @@ log = logging.getLogger(__name__)
 FRESH_FOR = timedelta(minutes=15)
 MAX_HOPS = 2
 MAX_ARTIFACTS = 50
+# Of those, comments take at most MAX_COMMENTS (the newest kept), so a long handoff
+# thread cannot crowd out what it links to; linked items may push comments down to
+# MIN_COMMENTS, the newest, which hold the latest handoff.
+MAX_COMMENTS = 30
+MIN_COMMENTS = 10
+MAX_KEPT_LINKS = 50  # recognised links kept with one artifact's observation
 MAX_QUERY = 500
 MAX_LIMIT = 20
 DUPLICATE_RATIO = 0.9
@@ -113,15 +119,22 @@ def _plain(value: object) -> object:
 class _Sources:
     """The tenant's connected actors for one tool call: contexts, statuses, deadline."""
 
-    def __init__(self, conn: sqlite3.Connection, scope: TenantScope, services: Services) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        scope: TenantScope,
+        services: Services,
+        seconds: float = TOOL_DEADLINE_SECONDS,
+    ) -> None:
         self.conn = conn
         self.scope = scope
         self.services = services
-        self.deadline = services.monotonic() + TOOL_DEADLINE_SECONDS
+        self.deadline = services.monotonic() + seconds
         self.allow = store.enabled_actors(conn, scope, services.registry)
         found = (services.registry.pack(p) for p in store.enabled_packs(conn, scope))
         self.packs: list[WorkPack] = [p for p in found if p is not None]
         self.status: dict[str, str] = {}
+        self.read_ok: set[str] = set()  # actors read successfully in this call
         self.connections: dict[str, Connection] = {}
         self._contexts: dict[str, AdapterContext | None] = {}
         self._stack = ExitStack()
@@ -141,6 +154,19 @@ class _Sources:
 
     def time_left(self) -> bool:
         return self.services.monotonic() < self.deadline
+
+    def out_of_time(self, actor_id: str) -> None:
+        """The deadline stopped a read. If this call already read the source well, what
+        is missing is the rest of the answer (``partial``), not the source (``failed``)."""
+        self.mark(actor_id, "partial" if actor_id in self.read_ok else "failed")
+
+    def _egress_failed(self, actor_id: str, reason: str) -> None:
+        if reason == "rate_limited":
+            self.mark(actor_id, "rate_limited")
+        elif reason == "deadline":
+            self.out_of_time(actor_id)
+        else:
+            self.mark(actor_id, "failed")
 
     def mark(self, actor_id: str, status: str) -> None:
         current = self.status.get(actor_id, "ok")
@@ -227,14 +253,14 @@ class _Sources:
         if context is None or manifest_search is None:
             return ()
         if not self.time_left():
-            self.mark(actor.id, "failed")
+            self.out_of_time(actor.id)
             return ()
         try:
             result = actor.adapter.search(  # type: ignore[union-attr]
                 context, text, limit=manifest_search.max_results
             )
         except EgressFailed as exc:
-            self.mark(actor.id, "rate_limited" if exc.reason == "rate_limited" else "failed")
+            self._egress_failed(actor.id, exc.reason)
             return ()
         except SourceError as exc:
             if exc.reason == "unauthorized":
@@ -249,12 +275,16 @@ class _Sources:
         if not isinstance(result, SearchResult):
             self.mark(actor.id, "failed")
             return ()
+        objects = tuple(
+            o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
+        )
         if result.partial:
             limited = result.stopped_by == "rate_limited"
             self.mark(actor.id, "rate_limited" if limited else "partial")
-        return tuple(
-            o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
-        )
+        if objects or not result.partial:
+            # It answered with evidence (even if not all of it): the source was read.
+            self.read_ok.add(actor.id)
+        return objects
 
     def fetch(
         self, actor: Actor, kind: str, native_id: str, link: str | None
@@ -267,7 +297,7 @@ class _Sources:
         if context is None:
             return "not_connected"
         if not self.time_left():
-            self.mark(actor.id, "failed")
+            self.out_of_time(actor.id)
             return "failed"
         try:
             found = actor.adapter.fetch(context, kind, native_id, link=link)  # type: ignore[union-attr]
@@ -281,7 +311,7 @@ class _Sources:
             self.mark(actor.id, "failed")
             return "failed"
         except EgressFailed as exc:
-            self.mark(actor.id, "rate_limited" if exc.reason == "rate_limited" else "failed")
+            self._egress_failed(actor.id, exc.reason)
             return "failed"
         except Exception:
             log.exception("%s fetch failed", actor.id)
@@ -294,6 +324,7 @@ class _Sources:
         ):
             self.mark(actor.id, "failed")
             return "failed"
+        self.read_ok.add(actor.id)
         return found
 
 
@@ -392,7 +423,10 @@ class Artifact:
     freshness: str = "unknown"  # fresh | stale | unknown
     current: artifacts.Current | None = None
     hop: int = 0
-    links: tuple[str, ...] = ()  # raw links from a live read, this call only
+    # Links to follow: from a live read in this call, else the recognised links kept
+    # with the last observation (IDs and links only, design §10).
+    links: tuple[str, ...] = ()
+    when: str = ""  # the source's own time for the object, where its manifest names one
 
     @property
     def id(self) -> str:
@@ -429,6 +463,8 @@ class _Builder:
         self.missing: list[dict[str, object]] = []
         self.full = False
         self.live: set[str] = set()  # artifacts read from a source in this call
+        self.left_out: set[str] = set()  # artifacts the cap kept out of this trail
+        self.followed: dict[tuple[str, str, str], Artifact | None] = {}  # links this call
 
     def _freshness(self, current: artifacts.Current | None) -> str:
         if current is None:
@@ -447,21 +483,87 @@ class _Builder:
         expansion go further out than the first resolution did."""
         if ref.source_ref_id in self.items:
             return self.items[ref.source_ref_id]
-        if len(self.items) >= MAX_ARTIFACTS:
-            self.full = True
-            return None
         current = artifacts.latest(self.conn, self.scope, ref.source_ref_id)
+        state = current.facts.get("state") if current else None
+        when = self._when(ref.provider, ref.kind, state if isinstance(state, dict) else {})
+        if not self._admit(ref.source_ref_id, ref.kind, when):
+            return None
         status = artifacts.fetch_status(self.conn, self.scope, ref.source_ref_id) or "ok"
         freshness = self._freshness(current)
         if status == "unavailable":
             # The last read failed in an outage: unknown until a good read (§11.1).
             status, freshness = "ok", "unknown"
+        kept = current.facts.get("links") if current else None
+        links = tuple(u for u in kept if isinstance(u, str)) if isinstance(kept, list) else ()
         item = Artifact(
             ref=ref, actor_id=ref.provider, status=status, current=current,
-            freshness=freshness, hop=hop,
+            freshness=freshness, hop=hop, links=links, when=when,
         )  # fmt: skip
         self.items[item.id] = item
         return item
+
+    def _when(self, actor_id: str, kind: str, state: dict[str, object]) -> str:
+        actor = self.sources.services.registry.actor(actor_id)
+        field_name = actor.manifest.times.get(kind) if actor else None
+        value = state.get(field_name) if field_name else None
+        return value if isinstance(value, str) else ""
+
+    def _admit(self, ref_id: str, kind: str, when: str) -> bool:
+        """Whether the artifact may join the trail under the cap, making room if it can.
+
+        At most MAX_ARTIFACTS, of which comments take at most MAX_COMMENTS: a newer
+        comment replaces the oldest, and any other artifact (a linked pull request) may
+        replace the oldest comment while more than MIN_COMMENTS remain. What is kept
+        out is counted and the trail says so."""
+        if ref_id in self.items:
+            return True
+        comments = [i for i in self.items.values() if i.ref.kind == "comment"]
+        oldest = min(comments, key=lambda i: (i.when, i.id), default=None)
+        if kind == "comment":
+            if len(comments) < min(MAX_COMMENTS, MAX_ARTIFACTS) and len(self.items) < (
+                MAX_ARTIFACTS
+            ):
+                return True
+            if oldest is not None and (oldest.when, oldest.id) < (when, ref_id):
+                self._evict(oldest)
+                return True
+        else:
+            if len(self.items) < MAX_ARTIFACTS:
+                return True
+            if oldest is not None and len(comments) > MIN_COMMENTS:
+                self._evict(oldest)
+                return True
+        self.full = True
+        self.left_out.add(ref_id)
+        return False
+
+    def cap_note(self) -> dict[str, object] | None:
+        """The missing entry that says the artifact cap kept something out, if it did."""
+        if not self.left_out:
+            return None
+        return {
+            "expected": f"{len(self.left_out)} more artifact(s)",
+            "reason": CAP_REASON,
+        }
+
+    def _evict(self, item: Artifact) -> None:
+        del self.items[item.id]
+        self.live.discard(item.id)
+        self.left_out.add(item.id)
+        self.full = True
+        # The evicted artifact's source is the one whose evidence the trail now lacks.
+        self.sources.mark(item.actor_id, "partial")
+
+    def _kept_links(self, obj: SourceObject) -> list[str]:
+        """The links in the object that an enabled actor recognises: kept with its
+        observation so a later call can follow them without reading the object again."""
+        kept: list[str] = []
+        for url in obj.links:
+            if url not in kept and parse_link(self.sources, url) is not None:
+                kept.append(url)
+            if len(kept) >= MAX_KEPT_LINKS:
+                break
+        return sorted(kept)
 
     def observe(self, obj: SourceObject, hop: int) -> Artifact | None:
         """Register a live object; ``None`` once the artifact cap is reached."""
@@ -477,8 +579,8 @@ class _Builder:
             kind=obj.kind,
             url=obj.link or None,
         )
-        if ref.source_ref_id not in self.items and len(self.items) >= MAX_ARTIFACTS:
-            self.full = True
+        when = self._when(actor.id, obj.kind, dict(obj.state))
+        if not self._admit(ref.source_ref_id, obj.kind, when):
             # Evidence this source returned is being dropped: its answer is not complete.
             self.sources.mark(actor.id, "partial")
             return None
@@ -490,6 +592,7 @@ class _Builder:
             "container": obj.container,
             "stage": stage,
             "named": [list(pair) for pair in named],
+            "links": self._kept_links(obj),
         }
         connection = self.sources.connections.get(actor.id)
         artifacts.record_observation(
@@ -514,9 +617,11 @@ class _Builder:
             current=current,
             hop=min(hop, previous.hop) if previous else hop,
             links=obj.links,
+            when=when,
         )
         self.items[item.id] = item
         self.live.add(item.id)
+        self.left_out.discard(item.id)
         return item
 
     def _stage_of(self, obj: SourceObject) -> tuple[str | None, list[tuple[str, str]]]:
@@ -580,30 +685,19 @@ class _Builder:
             if actor is None or target.native_id is None:
                 self._missing_link(target, "no reader for this link in this version")
                 continue
-            if not self.sources.time_left() or self.full:
-                self.sources.mark(actor.id, "partial")
-                return
-            known = self._known(actor.id, target.native_id)
-            result = self.sources.fetch(actor, target.kind, target.native_id, url)
-            if isinstance(result, SourceObject):
-                linked = self.observe(result, item.hop + 1)
-            elif result == "outside_pack":
-                entry = {"provider": actor.id, "kind": target.kind, "url": url}
-                if entry not in self.outside:
-                    self.outside.append(entry)
-                continue
-            elif result == "not_connected":
-                self._missing_link(target, "source not connected")
-                continue
-            elif known is not None:
-                linked = self.load(known, item.hop + 1)
-                if linked is not None:
-                    self.failed(linked, result)
+            key = (actor.id, target.kind, target.native_id)
+            if key in self.followed:
+                # Read once a call, however many comments link to it.
+                linked = self.followed[key]
             else:
-                if result in ("not_found", "inaccessible"):
-                    self._missing_link(target, f"linked object {result.replace('_', ' ')}")
+                if not self.sources.time_left():
+                    self.sources.mark(actor.id, "partial")
+                    return
+                linked = self._follow(actor, target, url, item.hop + 1)
+                self.followed[key] = linked
+            if linked is None or linked.id not in self.items:
                 continue
-            if linked is None or linked.id == item.id or item.current is None:
+            if linked.id == item.id or item.current is None:
                 continue
             evidence = [item.current.obs_id]
             if linked.current is not None:
@@ -617,6 +711,30 @@ class _Builder:
                 verification="verified",
                 evidence=evidence,
             )
+
+    def _follow(self, actor: Actor, target: LinkTarget, url: str, hop: int) -> Artifact | None:
+        """Read one linked object; ``None`` when there is nothing to relate to."""
+        native_id = target.native_id or ""
+        known = self._known(actor.id, native_id)
+        result = self.sources.fetch(actor, target.kind, native_id, url)
+        if isinstance(result, SourceObject):
+            return self.observe(result, hop)
+        if result == "outside_pack":
+            entry = {"provider": actor.id, "kind": target.kind, "url": url}
+            if entry not in self.outside:
+                self.outside.append(entry)
+            return None
+        if result == "not_connected":
+            self._missing_link(target, "source not connected")
+            return None
+        if known is not None:
+            linked = self.load(known, hop)
+            if linked is not None:
+                self.failed(linked, result)
+            return linked
+        if result in ("not_found", "inaccessible"):
+            self._missing_link(target, f"linked object {result.replace('_', ' ')}")
+        return None
 
     def _known(self, actor_id: str, native_id: str) -> SourceRef | None:
         for ref_id in artifacts.source_refs_by_native_id(
@@ -633,6 +751,45 @@ class _Builder:
         entry = {"expected": f"{name} {target.kind}", "reason": reason, "url": target.url}
         if entry not in self.missing:
             self.missing.append(entry)
+
+
+# --- reading text for a packet --------------------------------------------------------
+
+TEXT_SECONDS = 8.0  # the deadline for reading the few bodies a packet quotes
+
+
+def next_action_rules(
+    conn: sqlite3.Connection, scope: TenantScope, services: Services
+) -> list[NextActionRule]:
+    """The handoff conventions of the tenant's enabled packs that state one."""
+    rules = []
+    for pack_id in store.enabled_packs(conn, scope):
+        pack = services.registry.pack(pack_id)
+        if pack is not None and pack.next_action is not None:
+            rules.append(pack.next_action)
+    return rules
+
+
+def read_texts(
+    conn: sqlite3.Connection,
+    scope: TenantScope,
+    services: Services,
+    artifact_ids: Iterable[str],
+) -> dict[str, str | None]:
+    """The current text of each artifact, read live from its source now, or ``None``
+    where it could not be read. The text is held for this call only: nothing is
+    observed, recorded or journaled here (decision D12)."""
+    texts: dict[str, str | None] = {}
+    with _Sources(conn, scope, services, seconds=TEXT_SECONDS) as sources:
+        for artifact_id in artifact_ids:
+            ref = repository.get_source_ref(conn, scope, artifact_id)
+            actor = sources.actor(ref.provider) if ref is not None else None
+            if ref is None or actor is None:
+                texts[artifact_id] = None
+                continue
+            result = sources.fetch(actor, ref.kind, ref.native_id, ref.url)
+            texts[artifact_id] = result.text if isinstance(result, SourceObject) else None
+    return texts
 
 
 # --- find_work --------------------------------------------------------------------------
@@ -1006,6 +1163,11 @@ def work_trail(
         )
         if live:
             _refresh(builder, work)
+            cap = builder.cap_note()
+            if cap:
+                # Kept with the resolution: a cached trail lacks the items it left out,
+                # so it must still say why.
+                builder.missing.append(cap)
         elif last is not None:
             # Served from the registry: keep what the last resolution left open.
             for entry in last.missing:
@@ -1097,8 +1259,13 @@ def _refresh(builder: _Builder, work: repository.WorkItem) -> None:
         else:
             builder.failed(item, result if result != "not_connected" else "unknown")
 
-    for item in sorted(builder.items.values(), key=lambda i: (i.hop, i.id)):
-        if item.hop < MAX_HOPS and item.status == "ok":
+    # Nearest first, and newest first within a hop, so the newest handoff's links are
+    # followed before the deadline, not the oldest's.
+    ordered = sorted(builder.items.values(), key=lambda i: i.id)
+    ordered.sort(key=lambda i: i.when, reverse=True)
+    ordered.sort(key=lambda i: i.hop)
+    for item in ordered:
+        if item.id in builder.items and item.hop < MAX_HOPS and item.status == "ok":
             builder.expand(item)
     # What the work's own artifacts link to is part of its trail (verified links_to).
     for linked in builder.items.values():
@@ -1107,6 +1274,16 @@ def _refresh(builder: _Builder, work: repository.WorkItem) -> None:
                 conn, scope, work_id=work.work_id, source_ref_id=linked.id,
                 obs_id=linked.current.obs_id,
             )  # fmt: skip
+
+
+CAP_REASON = (
+    f"over the artifact limit of {MAX_ARTIFACTS}: the newest comments and the linked items "
+    "were kept"
+)
+
+
+def _is_cap_note(entry: dict[str, object]) -> bool:
+    return entry.get("reason") == CAP_REASON
 
 
 def _trail(
@@ -1194,6 +1371,9 @@ def _trail(
                 )
 
     missing = list(builder.missing)
+    cap = builder.cap_note()
+    if cap and not any(_is_cap_note(m) for m in missing):
+        missing.append(cap)
     # A deleted object keeps its stage in the trail, but does not count as present.
     present = {stages.get(i.id) for i in items if i.status != "not_found"}
     if "brief" in present and "findings" not in present:

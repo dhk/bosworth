@@ -63,6 +63,10 @@ class AdapterContext:
     allowlist: frozenset[str]
     credential: Secret = field(repr=False)
     http: EgressClient = field(repr=False)
+    # What the adapter has read in this tool call, so a second search in the same call
+    # (the work's response UUID after its request UUID) does not read it all again.
+    # It lives as long as the context: one tool call, in memory, never stored.
+    memo: dict[object, object] = field(default_factory=dict, repr=False, compare=False)
 
     def require_in_pack(self, value: str, *, link: str | None = None) -> str:
         """Return ``value`` if the enabled pack allows it, else raise ``OutsidePack``.
