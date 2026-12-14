@@ -9,8 +9,8 @@ and refuses to continue if anything is inconsistent:
   manifest declares, or which says it contacts a host the manifest does not list.
 
 An actor whose adapter module does not exist yet loads with ``adapter=None`` and lists
-as ``unavailable``. That is the honest state of Todoist, GitHub and Drive until PRs
-6, 8 and 9 add their adapters.
+as ``unavailable``. Todoist (PR 6), GitHub (PR 8) and Drive (PR 9) all ship adapters;
+a new actor's manifest can land before its adapter and stays honest the same way.
 
 Adapters are found only as ``bosworth.adapters.<actor_id>``. Tests pass ``adapters``
 directly instead, which is also how AT-D13 adds a fake fourth actor without touching

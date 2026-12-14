@@ -299,6 +299,19 @@ def test_connect_refuses_a_github_credential_of_the_wrong_shape(db, tenant, caps
     assert code == 0 and out.endswith("\tconnected")
 
 
+def test_connect_reads_a_drive_key_file_as_it_is(db, tenant, capsys, monkeypatch):
+    from tests._drive import KEY_ID, key_file
+
+    feed_stdin(monkeypatch, key_file(type="authorized_user"))
+    code, _, err = run(db, capsys, "connect", "--tenant", tenant, "--actor", "drive")
+    assert code == 1 and 'credential refused: expected a JSON key whose "type"' in err
+    assert KEY_ID not in err and "PRIVATE" not in err
+    assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM connections").fetchone()[0] == 0
+    feed_stdin(monkeypatch, key_file() + "\n")
+    code, out, _ = run(db, capsys, "connect", "--tenant", tenant, "--actor", "drive")
+    assert code == 0 and out.endswith("\tconnected")
+
+
 def test_pack_commands(db, tenant, capsys):
     args = ("enable-pack", "--tenant", tenant, "--pack", "agent-coordination")
     code, out, _ = run(db, capsys, *args, "--allow", "todoist=abc123")

@@ -1,5 +1,6 @@
 # Google Drive actor (design §6, §12). Adapter: bosworth.adapters.drive (PR 9).
-# A service account with Viewer on one folder the owner shares with it.
+# A service account with Viewer on one folder the owner shares with it. Its JSON key
+# is swapped for a one-hour drive.readonly token at the one POST endpoint below.
 schema: 1
 id: drive
 name: Google Drive
@@ -13,6 +14,7 @@ allowlist:
 credential:
   type: service_account
   scopes: [https://www.googleapis.com/auth/drive.readonly]
+  token_url: '^https://oauth2\.googleapis\.com/token$'
   setup: >-
     Create a Google Cloud service account with a JSON key, share the pilot folder with
     the service account's address as Viewer, then on the host run: bosworth admin
