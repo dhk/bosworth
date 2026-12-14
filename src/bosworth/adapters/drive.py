@@ -29,8 +29,9 @@ What it reads:
 * ``fetch``: a file or folder by ID.
 
 A file's text is read for the request only, to find identifiers and links, and is
-never stored (D12): Google Docs are exported as plain text, Sheets as CSV, and plain
-text files are downloaded. Other files are read by name alone. ``head_revision_id`` is
+never stored (D12): Google Docs are exported as plain text, Sheets as a zip of HTML
+pages (every tab), and plain text files are downloaded. Other files are read by name
+alone. ``head_revision_id`` is
 ``None`` for Google Docs, Sheets and Slides: Drive gives it only for files with binary
 content, and ``modified_time`` marks their changes.
 """
@@ -38,12 +39,15 @@ content, and ``modified_time`` marks their changes.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import threading
 import time
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlencode
 
@@ -77,7 +81,7 @@ SPREADSHEET = "application/vnd.google-apps.spreadsheet"
 # How each kind of file's text is read: (export MIME type, or None to download it).
 _TEXT: Mapping[str, str | None] = {
     DOCUMENT: "text/plain",
-    SPREADSHEET: "text/csv",
+    SPREADSHEET: "application/zip",  # every tab as HTML; text/csv holds the first only
     "text/plain": None,
     "text/markdown": None,
     "text/csv": None,
@@ -102,6 +106,12 @@ _FIELDS = "id,name,mimeType,modifiedTime,trashed,parents,headRevisionId"
 _DRIVES = {"supportsAllDrives": "true"}
 
 MAX_QUERY = 200
+MAX_SHEET_TEXT = 2 * 1024 * 1024  # a sheet's unpacked HTML, all tabs, read at most
+# Google's reasons for refusing a viewer the bytes of a file they can see. Only these mean
+# "read it by name"; any other 401 or 403 is the connection's problem.
+_NOT_DOWNLOADABLE = frozenset(
+    {"cannotDownloadFile", "cannotExportFile", "cannotDownloadAbusiveFile", "fileNotDownloadable"}
+)
 PAGE = 100
 JWT_LIFETIME = 3600  # Google's largest: exp at most one hour after iat
 REFRESH_MARGIN = 300
@@ -177,18 +187,81 @@ def _json(response: EgressResponse) -> Any:
         raise SourceError("unexpected") from None
 
 
-def _rate_limited(response: EgressResponse) -> bool:
+def _error_reasons(response: EgressResponse) -> set[str]:
     try:
-        body = json.loads(response.content)
-        errors = body["error"]["errors"]
-        reasons = {e.get("reason") for e in errors if isinstance(e, dict)}
+        errors = json.loads(response.content)["error"]["errors"]
+        return {
+            e["reason"] for e in errors if isinstance(e, dict) and isinstance(e.get("reason"), str)
+        }
     except (ValueError, KeyError, TypeError):
-        return False
-    return bool(reasons & {"rateLimitExceeded", "userRateLimitExceeded"})
+        return set()
+
+
+def _rate_limited(response: EgressResponse) -> bool:
+    return bool(_error_reasons(response) & {"rateLimitExceeded", "userRateLimitExceeded"})
+
+
+class _NotDownloadable(SourceError):
+    """The file is visible but its owner stopped viewers downloading or exporting it.
+    Anywhere else this reads as ``unauthorized``; ``_body`` reads the file by name."""
+
+    def __init__(self) -> None:
+        super().__init__("unauthorized")
+
+
+class _SheetText(HTMLParser):
+    """The cell text and link targets of the HTML pages in a sheet's zip export."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("style", "script"):
+            self._skip += 1
+        elif tag == "a":
+            self.parts.extend(f" {v} " for k, v in attrs if k == "href" and v)
+        elif tag in ("tr", "br", "p", "div"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("style", "script") and self._skip:
+            self._skip -= 1
+        elif tag == "td":
+            self.parts.append(",")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(data)
+
+
+def _sheet_text(content: bytes) -> str:
+    """Every tab's text from Google's zip export of a sheet; ``""`` if the archive is
+    unreadable or would unpack past MAX_SHEET_TEXT (read by name, as for a large file)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            pages = [i for i in archive.infolist() if i.filename.lower().endswith(".html")]
+            if sum(i.file_size for i in pages) > MAX_SHEET_TEXT:
+                return ""
+            out: list[str] = []
+            for info in sorted(pages, key=lambda i: i.filename):
+                with archive.open(info) as page:
+                    raw = page.read(MAX_SHEET_TEXT + 1)  # file_size is the archive's claim
+                if len(raw) > MAX_SHEET_TEXT:
+                    return ""
+                parser = _SheetText()
+                parser.feed(raw.decode("utf-8", errors="replace"))
+                out.append("".join(parser.parts))
+            return "\f".join(out)
+    except (zipfile.BadZipFile, OSError, EOFError):
+        return ""
 
 
 def _status_error(response: EgressResponse) -> SourceError:
     status = response.status_code
+    if status == 403 and _error_reasons(response) & _NOT_DOWNLOADABLE:
+        return _NotDownloadable()
     if status == 429 or (status == 403 and _rate_limited(response)):
         return SourceError("rate_limited")  # rate limited, not refused
     if status in (401, 403):
@@ -261,7 +334,7 @@ class DriveAdapter:
             # invalid_grant (a deleted or disabled key), invalid_client and the like.
             raise SourceError("unauthorized")
         if response.status_code != 200:
-            raise SourceError("unexpected")
+            raise _status_error(response)  # rate limited, or an HTTP error
         data = _json(response)
         if not isinstance(data, dict) or not isinstance(data.get("access_token"), str):
             raise SourceError("unexpected")
@@ -373,7 +446,7 @@ class DriveAdapter:
                 "/drive/v3/files",
                 {
                     "q": query,
-                    "fields": f"nextPageToken,files({_FIELDS})",
+                    "fields": f"nextPageToken,incompleteSearch,files({_FIELDS})",
                     "pageSize": str(max(1, min(limit, PAGE))),
                     "includeItemsFromAllDrives": "true",
                     **_DRIVES,
@@ -383,7 +456,8 @@ class DriveAdapter:
             if not isinstance(files, list):
                 raise SourceError("unexpected")
             partial = bool(body.get("nextPageToken")) or bool(body.get("incompleteSearch"))
-            for raw in files:
+            why: str | None = None  # the first reason a hit could not be read
+            for index, raw in enumerate(files):
                 if not isinstance(raw, dict):
                     continue
                 container = self._pack_parent(ctx, raw)
@@ -403,15 +477,16 @@ class DriveAdapter:
                             raise
                         return SearchResult(tuple(found), partial=True, stopped_by="rate_limited")
                     if exc.reason != "not_found":
-                        partial = True
+                        partial, why = True, why or exc.reason
                     continue
                 if len(found) >= limit:
-                    return SearchResult(tuple(found), partial=True)
+                    more = partial or index < len(files) - 1
+                    return SearchResult(tuple(found), partial=more, stopped_by=why)
         except EgressFailed as exc:
             if not found:
                 raise  # nothing read: the source failed, it did not answer in part
             return SearchResult(tuple(found), partial=True, stopped_by=exc.reason)
-        return SearchResult(tuple(found), partial=partial)
+        return SearchResult(tuple(found), partial=partial, stopped_by=why)
 
     def fetch(
         self, ctx: AdapterContext, kind: str, native_id: str, *, link: str | None = None
@@ -468,12 +543,12 @@ class DriveAdapter:
             if exc.reason == "too_large":
                 return ""  # read by name alone; the cap holds
             raise
-        except SourceError as exc:
-            if exc.reason == "unauthorized":
-                # A file whose owner stopped viewers downloading it is still visible:
-                # it is read by name, and the connection itself is fine.
-                return ""
-            raise
+        except _NotDownloadable:
+            # A file whose owner stopped viewers downloading it is still visible: it is
+            # read by name, and the connection itself is fine. Any other refusal raises.
+            return ""
+        if export == "application/zip":
+            return _sheet_text(response.content)
         return response.content.decode("utf-8", errors="replace")
 
     def _file(self, ctx: AdapterContext, raw: Mapping[str, Any], container: str) -> SourceObject:

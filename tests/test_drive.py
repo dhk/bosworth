@@ -361,13 +361,13 @@ def test_a_google_doc_is_read_as_plain_text_and_has_no_revision_id():
     every_request_is_a_read(fake)
 
 
-def test_a_sheet_is_read_as_csv():
+def test_a_sheet_is_read_from_its_zip_export():
     fake = FakeDrive()
     sheet = ADAPTER.fetch(context(fake), "file", SHEET)
     assert sheet.identifiers == (RESPONSE_UUID,)
     assert sheet.link == f"https://docs.google.com/spreadsheets/d/{SHEET}/edit"
     [export] = [r for r in fake.gets() if r.url.path.endswith("/export")]
-    assert _query(export)["mimeType"] == ["text/csv"]
+    assert _query(export)["mimeType"] == ["application/zip"]  # every tab, not just the first
 
 
 def test_a_text_file_is_downloaded_and_a_pdf_is_read_by_name_alone():
@@ -658,3 +658,65 @@ def test_a_rate_limit_on_the_first_file_fails_the_search_as_rate_limited(monkeyp
     with pytest.raises(SourceError) as caught:
         ADAPTER.search(context(FakeDrive()), REQUEST_UUID)
     assert caught.value.reason == "rate_limited"
+
+
+# --- Copilot on PR 37 ------------------------------------------------------------------
+
+
+def test_every_tab_of_a_sheet_is_read():
+    # Google's CSV export holds the first tab only: a UUID on another tab was lost.
+    fake = FakeDrive()
+    fake.world["files"][SHEET]["text"] = f"id\n1\fnotes,link\n{REQUEST_UUID},{PR_LINK}"
+    sheet = ADAPTER.fetch(context(fake), "file", SHEET)
+    assert REQUEST_UUID in sheet.identifiers
+    assert PR_LINK in sheet.links
+    assert "color" not in sheet.text  # styles are not text
+
+
+def test_a_sheet_export_that_unpacks_too_large_is_read_by_name(monkeypatch):
+    monkeypatch.setattr(drive, "MAX_SHEET_TEXT", 64)
+    fake = FakeDrive()
+    fake.world["files"][SHEET]["text"] = "a,b\n" * 100
+    sheet = ADAPTER.fetch(context(fake), "file", SHEET)
+    assert sheet.text == "" and sheet.title == "Tracker"
+
+
+@pytest.mark.parametrize(("status", "reason"), [(429, "rate_limited"), (503, "http_error")])
+def test_a_token_endpoint_error_keeps_its_reason(status, reason, monkeypatch):
+    fake = FakeDrive()
+    fake.world["token_error"] = (status, "busy")
+    monkeypatch.setattr("bosworth.actors.egress.RETRY_STATUSES", frozenset())
+    with pytest.raises(SourceError) as caught:
+        ADAPTER.fetch(context(fake), "file", DOC)
+    assert caught.value.reason == reason
+
+
+def test_an_incomplete_search_is_partial():
+    fake = FakeDrive()
+    fake.world["incomplete_search"] = True
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert found.objects and found.partial is True
+
+
+def test_a_hit_that_read_badly_says_why():
+    fake = FakeDrive()
+    fake.world["refuse"] = {f"/{DOC}/export": 500}
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert found.partial is True and found.stopped_by == "http_error"
+
+
+def test_a_search_that_read_every_hit_is_not_partial_at_the_limit():
+    fake = FakeDrive()
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert found.partial is False
+    exact = ADAPTER.search(context(fake), REQUEST_UUID, limit=len(found.objects))
+    assert exact.partial is False and len(exact.objects) == len(found.objects)
+
+
+def test_only_a_download_restriction_reads_a_file_by_name():
+    # A refused token or a second 401 is a connection problem, not a restricted file.
+    fake = FakeDrive()
+    fake.world["refuse"] = {f"/{DOC}/export": 403}  # 403 with no restriction reason
+    with pytest.raises(SourceError) as caught:
+        ADAPTER.fetch(context(fake), "file", DOC)
+    assert caught.value.reason == "unauthorized"

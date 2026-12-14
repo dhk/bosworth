@@ -20,9 +20,12 @@ The service account's RSA key is generated at import; no key is stored in the re
 
 from __future__ import annotations
 
+import html
+import io
 import json
 import re
 import time
+import zipfile
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs
 
@@ -105,6 +108,13 @@ def _file(file_id: str, name: str, mime: str, parents: list[str], text: str = ""
     if not mime.startswith("application/vnd.google-apps."):
         raw.setdefault("headRevisionId", "0B" + "r" * 20)
     return raw
+
+
+def _cell(value: str) -> str:
+    """A cell as Google writes it: escaped, a URL as a link."""
+    if value.startswith("https://"):
+        return f'<a href="{html.escape(value)}">{html.escape(value)}</a>'
+    return html.escape(value)
 
 
 def default_world() -> dict:
@@ -217,18 +227,38 @@ class FakeDrive:
                 "application/vnd.google-apps."
             ):
                 return httpx.Response(403, json={"error": {"code": 403}})
-            return self._content(raw)
+            return self._content(raw, params.get("mimeType", [""])[0])
         if params.get("alt") == ["media"]:
             if raw["mimeType"].startswith("application/vnd.google-apps."):
                 return httpx.Response(403, json={"error": {"code": 403}})
             return self._content(raw)
         return httpx.Response(200, json=self._meta(raw))
 
-    def _content(self, raw: dict) -> httpx.Response:
+    def _content(self, raw: dict, export: str = "") -> httpx.Response:
         if raw["id"] in self.world["no_download"]:
             return httpx.Response(
                 403, json={"error": {"code": 403, "errors": [{"reason": "cannotDownloadFile"}]}}
             )
+        if raw["mimeType"] == SPREADSHEET:
+            # A sheet's tabs are split by a form feed. Google's CSV export holds the first
+            # tab only; its zip export holds one HTML page per tab.
+            tabs = raw["text"].split("\f")
+            if export == "text/csv":
+                return httpx.Response(200, content=tabs[0].encode("utf-8"))
+            if export != "application/zip":
+                return httpx.Response(400, json={"error": {"code": 400}})
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+                for n, tab in enumerate(tabs, start=1):
+                    cells = "".join(
+                        "<tr>" + "".join(f"<td>{_cell(c)}</td>" for c in row.split(",")) + "</tr>"
+                        for row in tab.splitlines()
+                    )
+                    head = "<head><style>td { color: red }</style></head>"
+                    page = f"<html>{head}<body><table>{cells}</table></body></html>"
+                    archive.writestr(f"Sheet{n}.html", page)
+                archive.writestr("resources/sheet.css", "td { color: red }")
+            return httpx.Response(200, content=out.getvalue())
         return httpx.Response(200, content=raw["text"].encode("utf-8"))
 
     def _list(self, params: dict) -> httpx.Response:
@@ -254,6 +284,9 @@ class FakeDrive:
         body: dict = {"files": hits[:size]}
         if len(hits) > size:
             body["nextPageToken"] = "page2"
+        fields = params.get("fields", [""])[0]
+        if self.world.get("incomplete_search") and "incompleteSearch" in fields:
+            body["incompleteSearch"] = True  # Google returns only the fields asked for
         return httpx.Response(200, json=body)
 
     def _mint(self, request: httpx.Request) -> httpx.Response:
