@@ -27,7 +27,7 @@ recognises:
 objects:
   project: {states: [name, archived], stage: coordination}
   task: {states: [completed, due, responsible_uid, section_id, comment_count], stage: coordination}
-  comment: {states: [posted_at], stage: coordination}
+  comment: {states: [posted_at], stage: coordination, time: posted_at}
 search:
   identifiers: [request_uuid, response_uuid]
   free_text: true

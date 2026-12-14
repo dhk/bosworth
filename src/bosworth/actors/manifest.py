@@ -17,7 +17,8 @@ Format (YAML, ``schema: 1``)::
     recognises:
       identifiers: [{name: ..., pattern: ..., object: task}]
       links: [{host: app.todoist.com, path: '^/...$', object: task}]
-    objects: {task: {states: [completed, responsible_uid], stage: coordination}}
+    objects: {task: {states: [completed, responsible_uid], stage: coordination},
+              comment: {states: [posted_at], time: posted_at}}  # time: what dates it
     search: {identifiers: [request_uuid], free_text: true, max_results: 20}
     links_out: {task: [description]}
     interventions:
@@ -145,6 +146,7 @@ class ActorManifest:
     links_out: dict[str, tuple[str, ...]]
     interventions: tuple[InterventionRule, ...]
     capabilities: tuple[Capability, ...]
+    times: dict[str, str]  # object -> the state field that dates it, where one does
 
 
 def _token_url(c: _Check, value: Any) -> re.Pattern[str] | None:
@@ -309,16 +311,22 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
 
     objects: dict[str, tuple[str, ...]] = {}
     object_stages: dict[str, str] = {}
+    object_times: dict[str, str] = {}
     obj_raw = top.get("objects")
     if not isinstance(obj_raw, dict) or not obj_raw:
         c.add("objects must be a non-empty mapping")
     else:
         for key, spec in obj_raw.items():
             obj = c.name(key, f"objects.{key}")
-            body = c.mapping(spec, f"objects.{key}", {"states"}, {"stage"})
+            body = c.mapping(spec, f"objects.{key}", {"states"}, {"stage", "time"})
             objects[obj] = c.names(body.get("states", []), f"objects.{key}.states")
             if "stage" in body:
                 object_stages[obj] = c.choice(body["stage"], f"objects.{key}.stage", STAGES)
+            if "time" in body:
+                when = c.name(body["time"], f"objects.{key}.time")
+                if when and when not in objects[obj]:
+                    c.add(f"objects.{key}.time names {when}, which is not under its states")
+                object_times[obj] = when
 
     def known_object(value: Any, where: str) -> str:
         obj = c.name(value, where)
@@ -459,6 +467,7 @@ def parse_manifest(data: Any, source: str = "manifest") -> ActorManifest:
         links_out=links_out,
         interventions=tuple(interventions),
         capabilities=tuple(capabilities),
+        times=object_times,
     )
 
 

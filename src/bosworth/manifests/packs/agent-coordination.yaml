@@ -22,3 +22,11 @@ stages:
     title: '^For [^|]{1,80} \| (?P<request_uuid>[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?: \||$)'
   - stage: findings
     title: '^From [^|]{1,80} \| (?P<request_uuid>[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?: \| (?P<response_uuid>[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))?(?: \||$)'
+# The protocol's handoff lines in a coordination comment: "Next actor: ..." (or "Next
+# agent: ...") and "Next action: ...", each on its own line or one after the other,
+# optionally in bold. The actor runs to the end of its sentence or line; the action to
+# the end of its first sentence or its line. Read from the newest comments when a
+# packet is built, quoted with a citation, never stored.
+next_action:
+  actor: '(?im)\bnext (?:actor|agent)\**:\**[ \t]*(?P<value>[^.\n]{1,200})'
+  action: '(?im)\bnext action\**:\**[ \t]*(?P<value>[^\n]{1,300}?)(?=\.(?:\s|$)|$)'

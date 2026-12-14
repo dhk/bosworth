@@ -71,7 +71,7 @@ READ_ENDPOINTS: tuple[re.Pattern[str], ...] = (
 
 PAGE_SIZE = 200  # Todoist's maximum page size
 MAX_PAGES = 10  # per listing: up to 2,000 tasks or comments
-MAX_COMMENTS_PER_TASK = 50  # matching comments kept per task in a search
+MAX_COMMENTS_PER_TASK = 50  # matching comments kept per task in a search, the newest
 MAX_QUERY = 200
 
 
@@ -147,6 +147,23 @@ class TodoistAdapter:
     def _pages(
         self, ctx: AdapterContext, path: str, params: Mapping[str, str]
     ) -> Iterator[list[dict[str, Any]]]:
+        """A listing's pages, read once per tool call: a later read of the same listing in
+        the same call is served from the context's memo. Only a whole listing is kept;
+        one cut short by an error or the page limit is read again next time."""
+        key = (path, tuple(sorted(params.items())))
+        kept = ctx.memo.get(key)
+        if isinstance(kept, list):
+            yield from kept
+            return
+        read: list[list[dict[str, Any]]] = []
+        for page in self._read_pages(ctx, path, params):
+            read.append(page)
+            yield page
+        ctx.memo[key] = read
+
+    def _read_pages(
+        self, ctx: AdapterContext, path: str, params: Mapping[str, str]
+    ) -> Iterator[list[dict[str, Any]]]:
         cursor: str | None = None
         for _ in range(MAX_PAGES):
             query = dict(params, limit=str(PAGE_SIZE))
@@ -208,17 +225,19 @@ class TodoistAdapter:
 
         def comments(project_id: str, item: tuple[str, str], task_id: str | None) -> bool:
             nonlocal partial
-            kept = 0
-            for comment in self._comments(ctx, project_id, task_id=task_id):
-                if needle not in comment.text.lower():
-                    continue
-                if kept >= MAX_COMMENTS_PER_TASK:
-                    partial = True
-                    break
-                if not admit(item):
-                    return False
-                found.append(comment)
-                kept += 1
+            matching = [
+                c
+                for c in self._comments(ctx, project_id, task_id=task_id)
+                if needle in c.text.lower()
+            ]
+            if len(matching) > MAX_COMMENTS_PER_TASK:
+                # Keep the newest: the latest handoff matters most to whoever resumes.
+                partial = True
+                matching.sort(key=lambda c: str(c.state.get("posted_at") or ""))
+                matching = matching[-MAX_COMMENTS_PER_TASK:]
+            if matching and not admit(item):
+                return False
+            found.extend(matching)
             return True
 
         try:
