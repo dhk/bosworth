@@ -421,6 +421,11 @@ class GitHubAdapter:
                 except SourceError as exc:
                     if exc.reason == "unauthorized":
                         raise  # the connection needs attention, not a partial answer
+                    if exc.reason == "rate_limited":
+                        # GitHub asked us to stop: reading more hits would be refused too.
+                        if not found:
+                            raise
+                        return SearchResult(tuple(found), partial=True, stopped_by="rate_limited")
                     partial = True  # a hit that read badly: the answer is incomplete
                     continue
                 if hit is not None:

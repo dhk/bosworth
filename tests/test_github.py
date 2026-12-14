@@ -514,6 +514,39 @@ def test_a_search_the_rate_limiter_cut_short_says_so():
     assert found.partial is True and found.stopped_by == "rate_limited"
 
 
+def _rate_limited_after(monkeypatch, good: int) -> None:
+    """Make every hit after the first ``good`` ones answer as GitHub's rate limit does."""
+    real, seen = github.GitHubAdapter._hit, [0]
+
+    def hit(self, ctx, raw, repos):
+        seen[0] += 1
+        if seen[0] > good:
+            raise SourceError("rate_limited")
+        return real(self, ctx, raw, repos)
+
+    monkeypatch.setattr(github.GitHubAdapter, "_hit", hit)
+
+
+def test_a_rate_limit_while_reading_hits_stops_the_search_and_says_so(monkeypatch):
+    # Copilot on PR 36: a rate limit on a hit is not "a hit that read badly".
+    fake = FakeGitHub()
+    fake.world["issues"][(IN, 27)] = fake.world["issues"][(IN, 26)] | {
+        "number": 27,
+        "title": f"Also {REQUEST_UUID}",
+    }
+    _rate_limited_after(monkeypatch, good=1)
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert [o.native_id for o in found.objects] == [f"{IN}#18"]
+    assert found.partial is True and found.stopped_by == "rate_limited"
+
+
+def test_a_rate_limit_on_the_first_hit_fails_the_search_as_rate_limited(monkeypatch):
+    _rate_limited_after(monkeypatch, good=0)
+    with pytest.raises(SourceError) as caught:
+        ADAPTER.search(context(FakeGitHub()), REQUEST_UUID)
+    assert caught.value.reason == "rate_limited"
+
+
 def test_searches_share_a_budget_below_githubs_thirty_a_minute(monkeypatch):
     # Copilot on PR 31: the general egress bucket allows 5 a second; search allows 30 a minute.
     assert github.SEARCH_PER_MINUTE < 30

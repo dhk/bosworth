@@ -49,6 +49,7 @@ import sqlite3
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from bosworth import resolver
 from bosworth.actors.pack import NextActionRule
@@ -155,7 +156,32 @@ def _time_of(services: Services, artifact: dict) -> str:
     actor = services.registry.actor(str(artifact["provider"]))
     field = actor.manifest.times.get(str(artifact["kind"])) if actor else None
     value = artifact["current"]["state"].get(field) if field else None
-    return value if isinstance(value, str) else ""
+    return value if isinstance(value, str) and _instant(value) is not None else ""
+
+
+def _instant(value: str) -> float | None:
+    """A source's ISO 8601 time as seconds since the epoch, for ordering across sources
+    that write it differently (``…Z``, ``….500000Z``, ``…-08:00``). ``None`` when it is
+    missing, unreadable or has no zone: such an artifact counts as undated."""
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
+
+
+def _utc_minute(value: str) -> str:
+    """A time as ``YYYY-MM-DD HH:MM`` in UTC, whatever zone the source wrote it in."""
+    when = _instant(value)
+    if when is None:
+        return ""
+    return datetime.fromtimestamp(when, UTC).strftime("%Y-%m-%d %H:%M")
+
+
+def _newest_key(services: Services, artifact: dict) -> tuple[bool, float]:
+    """Sort key, used with ``reverse=True``: dated artifacts newest first, undated last."""
+    when = _instant(_time_of(services, artifact))
+    return (when is not None, when or 0.0)
 
 
 def _newest_comments(services: Services, artifacts: list[dict]) -> list[dict]:
@@ -165,7 +191,7 @@ def _newest_comments(services: Services, artifacts: list[dict]) -> list[dict]:
         for a in artifacts
         if a["kind"] == "comment" and a["current"]["status"] == "ok" and _time_of(services, a)
     ]
-    dated.sort(key=lambda a: (_time_of(services, a), a["artifact_id"]), reverse=True)
+    dated.sort(key=lambda a: (*_newest_key(services, a), a["artifact_id"]), reverse=True)
     return dated[:MAX_HANDOFF_READS]
 
 
@@ -219,7 +245,7 @@ def _handoff_lines(handoff: _Handoff) -> Callable[[dict[str, int]], list[str]]:
             ]
         number = cite.get(handoff.artifact_id or "")
         source = f"[{number}]" if number else _quote(handoff.url, 200)
-        day = _quote(handoff.when[:10], 10)
+        day = _utc_minute(handoff.when)[:10]
         out = []
         if handoff.actor:
             out.append(f'Next actor: "{_quote(handoff.actor)}" {source}')
@@ -243,7 +269,7 @@ def _trail_line(services: Services, a: dict, number: int, excerpts: dict[str, st
     actor = services.registry.actor(str(a["provider"]))
     time_field = actor.manifest.times.get(str(a["kind"])) if actor else None
     when = _time_of(services, a)
-    dated = f" of {_quote(when[:10], 10)} {_quote(when[11:16], 5)} UTC" if when else ""
+    dated = f" of {_utc_minute(when)} UTC" if when else ""
     excerpt = excerpts.get(a["artifact_id"])
     if excerpt:
         named = f': "{excerpt}"'
@@ -330,7 +356,7 @@ def assemble_context(
     # changed; within each, newest first by the time field its manifest names, so the
     # budget drops the oldest. Undated artifacts follow, by stage. The sorts are stable.
     readable.sort(key=lambda a: (stage_rank.get(a["stage"], len(stage_rank)), a["artifact_id"]))
-    readable.sort(key=lambda a: _time_of(services, a), reverse=True)
+    readable.sort(key=lambda a: _newest_key(services, a), reverse=True)
     readable.sort(
         key=lambda a: (
             a["artifact_id"] != pinned,  # the comment the next action is cited from

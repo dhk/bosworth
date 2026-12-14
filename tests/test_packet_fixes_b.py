@@ -243,3 +243,30 @@ def test_pull_requests_come_back_newest_first(tmp_path, order):
     prs = [x for x in lines_of(packet, "Trail:") if "GitHub pull_request" in x]
     assert [x.split("of 2026-12-")[1][:2] for x in prs] == ["13", "12", "11"]
     assert all("created_at" not in x for x in prs)  # the date is shown once, as "of"
+
+
+def test_times_in_different_formats_order_by_the_instant(tmp_path):
+    # Copilot on PR 36: "…10:00:00.500000Z" is newer than "…10:00:00Z", though it sorts
+    # lower as text. Order by the parsed instant; an unreadable time counts as undated.
+    from bosworth.assembler import _instant
+
+    assert _instant("2026-12-13T10:00:00.500000Z") > _instant("2026-12-13T10:00:00Z")
+    assert _instant("2026-12-13T02:00:01-08:00") > _instant("2026-12-13T10:00:00Z")
+    assert _instant("2026-12-13T10:00:00") is None  # no zone
+    assert _instant("soon") is None and _instant("") is None
+    from bosworth.assembler import _utc_minute
+
+    assert _utc_minute("2026-12-13T02:00:01-08:00") == "2026-12-13 10:00"  # shown in UTC
+
+
+def test_a_reconnect_status_carries_no_older_reason():
+    # Copilot on PR 36: an http_error then an unauthorized read is needs_reauth, alone.
+    from bosworth.resolver import _Sources
+
+    sources = _Sources.__new__(_Sources)
+    sources.status, sources.reasons, sources.read_ok = {}, {}, set()
+    sources._source_error("github", "http_error")
+    assert sources.reason("github", "failed") == "http_error"
+    sources._source_error("github", "unauthorized")
+    assert sources.status["github"] == "needs_reauth"
+    assert "github" not in sources.reasons

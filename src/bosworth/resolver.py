@@ -188,6 +188,7 @@ class _Sources:
     def _source_error(self, actor_id: str, reason: str) -> None:
         if reason == "unauthorized":
             self.status[actor_id] = "needs_reauth"
+            self.reasons.pop(actor_id, None)  # the status says why; an older reason doesn't
         elif reason == "rate_limited":
             self.mark(actor_id, "rate_limited", "rate_limited")
         else:
