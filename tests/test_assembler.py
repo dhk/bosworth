@@ -91,9 +91,7 @@ def test_manifest_is_journaled_as_references_and_versions_only(tmp_path):
     assert result["manifest_id"] == event.event_id
     summary = event.summary
     assert summary["purpose"] == "resume"
-    assert {i["artifact_id"] for i in summary["included"]} == {
-        i["artifact_id"] for i in result["included"]
-    }
+    assert summary["included"] == [i["artifact_id"] for i in result["included"]]
     text = str(summary)
     assert "Resolver research" not in text and "PR 7" not in text  # no titles or bodies
     assert "http" not in text  # no URLs: references and revisions only
@@ -202,3 +200,66 @@ def test_another_tenants_work_is_not_assembled(tmp_path):
         assembler.assemble_context(w.conn, assembling(w, "b"), w.services, work_id, "resume")
         is None
     )
+
+
+def fifty_artifact_world(tmp_path) -> tuple[World, str, dict]:
+    """The largest trail the resolver keeps: a brief and 49 handoff comments."""
+    handoffs = tuple(
+        _comment(f"6Jf8H{n:04d}aaaaaa", "6Jf8B0001aaaaaaa", f"Handoff note {n} | {REQ}")
+        for n in range(resolver.MAX_ARTIFACTS - 1)
+    )
+    todoist = world_with(brief(), comments=handoffs)
+    w = World(tmp_path, todoist)
+    return w, w.work_for(REQ), todoist
+
+
+def test_links_outside_the_pack_are_unresolved(tmp_path):
+    other = pull_request(number=3, repo="someone/else")
+    task = brief()
+    task["description"] += " Also https://github.com/someone/else/pull/3"
+    w = World(tmp_path, world_with(task, comments=(findings(),)), github=(pull_request(), other))
+    result = assemble(w, w.work_for(REQ))
+    [note] = [u for u in result["unresolved"] if "outside the enabled pack" in u]
+    assert note.startswith("1 GitHub link")
+    assert note in result["packet"].split("Not complete:")[1]
+
+
+def test_an_incomplete_trail_is_never_reported_as_complete(tmp_path, monkeypatch):
+    w, work_id, _ = trail_world(tmp_path)
+    real = resolver.work_trail
+
+    def incomplete(*args, **kwargs):
+        trail = real(*args, **kwargs)
+        return {**trail, "complete": False}  # incomplete with no other reason given
+
+    monkeypatch.setattr(resolver, "work_trail", incomplete)
+    result = assemble(w, work_id)
+    assert result["unresolved"] == ["the trail is not complete"]
+    assert "Not complete:" in result["packet"]
+
+
+def test_the_smallest_budget_holds_however_much_is_unresolved(tmp_path):
+    w, work_id, todoist = fifty_artifact_world(tmp_path)
+    w.trail(work_id, refresh="always")
+    todoist["comments"].clear()  # every handoff comment is deleted
+    w.now += resolver.FRESH_FOR + timedelta(minutes=1)
+    result = assemble(w, work_id, budget_tokens=assembler.MIN_BUDGET)
+    assert result["token_estimate"] <= assembler.MIN_BUDGET
+    gone = [e for e in result["excluded"] if e["reason"] == "inaccessible"]
+    assert len(gone) == resolver.MAX_ARTIFACTS - 1
+    # the detail stays in the structured output, the packet carries a count
+    assert sum("could not be read" in u for u in result["unresolved"]) == len(gone)
+    assert f"{len(gone)} artifact(s) could not be read" in result["packet"]
+
+
+def test_the_largest_trail_fits_the_journaled_manifest(tmp_path):
+    w, work_id, _ = fifty_artifact_world(tmp_path)
+    result = assemble(w, work_id, budget_tokens=assembler.MAX_BUDGET)
+    assert len(result["included"]) + len(result["excluded"]) == resolver.MAX_ARTIFACTS
+    event = journal.latest_event(
+        w.conn, assembling(w), subject_ref=work_id, event_type=assembler.EVENT_TYPE
+    )
+    assert event is not None and event.event_id == result["manifest_id"]
+    manifest = event.summary
+    assert manifest["included"] == [i["artifact_id"] for i in result["included"]]
+    assert set(manifest["versions"]) >= set(manifest["included"])

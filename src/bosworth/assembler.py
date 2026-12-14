@@ -11,7 +11,10 @@ What goes in (decision D12): titles, current state fields and links, all of whic
 registry already holds. No document, task or comment bodies are read into the packet.
 
 Budget: the packet's size is estimated at four characters a token. The header and the
-list of what is unresolved always go in; artifacts are then added in priority order
+list of what is unresolved always go in, kept to a bounded size: repeated omissions are
+counted in the packet and listed one by one in ``unresolved`` and ``excluded``. If even
+that does not fit the budget, the packet drops to counts only. Artifacts are then added
+in priority order
 (those that need the owner, then those changed since the last packet, then by stage)
 until the next would pass the budget. What does not fit is listed under ``excluded``
 with reason ``budget``. An artifact that could not be read is excluded as
@@ -19,7 +22,9 @@ with reason ``budget``. An artifact that could not be read is excluded as
 
 Manifest: every packet is journaled as a ``context_assembled`` event whose summary
 holds only references and versions (artifact and version IDs), never titles, URLs or
-text. Change detection compares the trail's current versions with the newest manifest
+text. Each ID appears once (``versions`` maps every readable artifact to its version,
+``included`` lists IDs in packet order), so the largest trail fits the journal's limit.
+Change detection compares the trail's current versions with the newest manifest
 for the same work: an artifact whose version differs, or that is new, is listed under
 changes with its new version.
 """
@@ -44,6 +49,7 @@ DEFAULT_BUDGET = 2000
 CHARS_PER_TOKEN = 4
 MAX_QUOTE = 120  # characters of a title or state value quoted into the packet
 MAX_STATE_FIELDS = 6
+MAX_NOTE_LINES = 5  # one-by-one lines per list in the packet before it counts the rest
 EVENT_TYPE = "context_assembled"
 
 _PURPOSE_LINE = {
@@ -163,27 +169,58 @@ def assemble_context(
         )
     )
 
-    # What is unresolved always goes in: it is what the reader must not assume.
-    unresolved: list[str] = []
-    for actor_id, status in sorted(trail["sources"].items()):  # type: ignore[union-attr]
-        if status != "ok":
-            unresolved.append(f"{_provider(services, actor_id)} is {status}")
-    for m in trail["missing"]:  # type: ignore[union-attr]
-        unresolved.append(f"{_quote(m.get('expected'))}: {_quote(m.get('reason'))}")
+    # What is unresolved always goes in: it is what the reader must not assume. The
+    # structured list has every item; the packet counts what repeats (see render).
+    sources_not_ok = [
+        f"{_provider(services, actor_id)} is {status}"
+        for actor_id, status in sorted(trail["sources"].items())  # type: ignore[union-attr]
+        if status != "ok"
+    ]
+    outside: dict[str, int] = {}
+    for o in trail["outside_pack"]:  # type: ignore[union-attr]
+        name = _provider(services, str(o.get("provider")))
+        outside[name] = outside.get(name, 0) + 1
+    outside_notes = [
+        f"{n} {name} link(s) outside the enabled pack were not read"
+        for name, n in sorted(outside.items())
+    ]
+    missing_notes = [
+        f"{_quote(m.get('expected'))}: {_quote(m.get('reason'))}"
+        for m in trail["missing"]  # type: ignore[union-attr]
+    ]
+    unreadable = sum(e["reason"] == "inaccessible" for e in excluded)
+    unfresh = len(excluded) - unreadable
+    unresolved = [*sources_not_ok, *outside_notes, *missing_notes]
     for e in excluded:
         reason = "could not be read" if e["reason"] == "inaccessible" else "not read freshly"
         unresolved.append(f"artifact {e['artifact_id']} {reason}")
+    fallback = not trail["complete"] and not unresolved
+    if fallback:
+        unresolved.append("the trail is not complete")
 
-    def render(included: list[dict], dropped: int) -> str:
+    def render(included: list[dict], dropped: int, detail: bool) -> str:
         cite = {a["artifact_id"]: n for n, a in enumerate(included, start=1)}
-        notes = list(unresolved)
+        shown = MAX_NOTE_LINES if detail else 0
+        notes = [*sources_not_ok, *outside_notes, *missing_notes[:shown]]
+        if len(missing_notes) > shown:
+            more = "more " if shown else ""
+            notes.append(f"{len(missing_notes) - shown} {more}expected item(s) missing")
+        if unreadable:
+            notes.append(f"{unreadable} artifact(s) could not be read")
+        if unfresh:
+            notes.append(f"{unfresh} artifact(s) not read freshly")
+        if fallback:
+            notes.append("the trail is not complete")
         if dropped:
             notes.append(f"{dropped} more artifact(s) left out to fit the budget")
         lines = [
             f"Bosworth context packet for {purpose}: {_PURPOSE_LINE[purpose]}.",
             f'Work: "{_quote(trail["title"])}" ({trail["work_id"]})',
         ]
-        idents = [_quote(v, 80) for v in trail["identifiers"]]  # type: ignore[union-attr]
+        all_idents = list(trail["identifiers"])  # type: ignore[call-overload]
+        idents = [_quote(v, 80) for v in all_idents[: shown or 1]]
+        if len(all_idents) > len(idents):
+            idents.append(f"{len(all_idents) - len(idents)} more")
         if idents:
             lines.append("Identifiers: " + ", ".join(idents))
         lines += [
@@ -217,9 +254,11 @@ def assemble_context(
         ]
         if wanted:
             lines.append("Needs you:")
-            for i in wanted:
+            for i in wanted[: shown or 1]:
                 ref = f" [{cite[i['artifact_id']]}]" if i.get("artifact_id") in cite else ""
                 lines.append(f"- {_quote(i['summary'])}{ref}")
+            if len(wanted) > (shown or 1):
+                lines.append(f"- and {len(wanted) - (shown or 1)} more")
             lines.append("")
         if included:
             lines.append("Trail:")
@@ -240,16 +279,18 @@ def assemble_context(
         lines += [f"[{n}] {a['url']}" for n, a in enumerate(included, start=1)]
         return "\n".join(lines) + "\n"
 
+    # Full detail if the packet with no artifacts fits the budget; counts only if not.
+    detail = estimate_tokens(render([], len(readable), True)) <= budget_tokens
     included: list[dict] = []
     for n, a in enumerate(readable):
-        trial = render([*included, a], len(readable) - n - 1)
+        trial = render([*included, a], len(readable) - n - 1, detail)
         if estimate_tokens(trial) > budget_tokens:
             break
         included.append(a)
     for a in readable[len(included) :]:
         excluded.append({"artifact_id": a["artifact_id"], "reason": "budget"})
     dropped = len(readable) - len(included)
-    packet = render(included, dropped)
+    packet = render(included, dropped, detail)
     if dropped:
         unresolved.append(f"{dropped} more artifact(s) left out to fit the budget")
 
@@ -265,11 +306,10 @@ def assemble_context(
         "work_id": trail["work_id"],
         "purpose": purpose,
         "budget_tokens": budget_tokens,
-        "included": [
-            {"artifact_id": a["artifact_id"], "version_id": a["version"]["version_id"]}
-            for a in included
-        ],
-        "excluded": excluded,
+        # each ID once: versions holds every readable artifact's version, included the
+        # packet order, excluded each left-out artifact's reason
+        "included": [a["artifact_id"] for a in included],
+        "excluded": {str(e["artifact_id"]): e["reason"] for e in excluded},
         "versions": versions,
         "token_estimate": estimate_tokens(packet),
         "assembled_at": assembled_at,
