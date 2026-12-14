@@ -31,8 +31,8 @@ recognises:
     - {host: github.com, path: '^/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/issues/[0-9]{1,9}$', object: issue}
     - {host: github.com, path: '^/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/commit/[0-9a-f]{7,40}$', object: commit}
 objects:
-  pull_request: {states: [state, merged, merge_commit_sha, head_sha, base, checks, review_requested], stage: engineering}
-  issue: {states: [state, assignees], stage: engineering}
+  pull_request: {states: [state, merged, merge_commit_sha, head_sha, base, checks, review_requested, created_at], stage: engineering, time: created_at}
+  issue: {states: [state, assignees, created_at], stage: engineering, time: created_at}
   commit: {states: [checks], stage: engineering}
 search:
   identifiers: [request_uuid, response_uuid]

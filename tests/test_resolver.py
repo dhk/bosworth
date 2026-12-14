@@ -706,7 +706,7 @@ def test_trail_is_read_from_the_registry_shape(tmp_path):
     assert set(trail) == {
         "work_id", "title", "identifiers", "stages", "artifacts", "relationships",
         "assertions", "open_loops", "decisions", "interventions", "missing",
-        "outside_pack", "sources", "complete",
+        "outside_pack", "sources", "source_reasons", "complete",
     }  # fmt: skip
     first = trail["artifacts"][0]
     assert set(first) == {

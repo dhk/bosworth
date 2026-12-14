@@ -333,10 +333,28 @@ def test_a_pull_request_maps_state_checks_and_a_review_request():
         "base": "main",
         "checks": "failure",
         "review_requested": True,  # the account, whatever its spelling
+        "created_at": "2026-12-12T09:30:00Z",  # fixed, unlike updated_at
     }
     assert REQUEST_UUID in pull.identifiers
     assert pull.links == (EVIL,)  # found, never fetched
     every_request_is_a_read(fake)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-12-12T09:30:00Z", "2026-12-12T09:30:00Z"),
+        ("2026-12-12T01:30:00-08:00", "2026-12-12T09:30:00Z"),
+        ("2026-12-12T09:30:00", None),  # no zone: not trusted to date anything
+        ("yesterday", None),
+        (None, None),
+        (1765531800, None),
+    ],
+)
+def test_github_times_are_read_as_utc_or_not_at_all(raw, expected):
+    from bosworth.adapters.github import _time
+
+    assert _time(raw) == expected
 
 
 def test_a_merged_pull_request_carries_its_merge_commit():
@@ -370,7 +388,11 @@ def test_check_runs_roll_up(runs, total, rollup):
 def test_an_issue_maps_state_assignees_and_identifiers_in_its_comments():
     fake = FakeGitHub()
     issue = ADAPTER.fetch(context(fake), "issue", f"{IN}#26")
-    assert issue.state == {"state": "open", "assignees": ["testowner"]}
+    assert issue.state == {
+        "state": "open",
+        "assignees": ["testowner"],
+        "created_at": "2026-12-11T08:00:00Z",
+    }
     assert RESPONSE_UUID in issue.identifiers  # posted in a comment, not the body
     assert issue.link == f"https://github.com/{IN}/issues/26"
 
@@ -490,6 +512,39 @@ def test_a_search_the_rate_limiter_cut_short_says_so():
     found = ADAPTER.search(ctx, REQUEST_UUID)
     assert [o.native_id for o in found.objects] == [f"{IN}#18"]
     assert found.partial is True and found.stopped_by == "rate_limited"
+
+
+def _rate_limited_after(monkeypatch, good: int) -> None:
+    """Make every hit after the first ``good`` ones answer as GitHub's rate limit does."""
+    real, seen = github.GitHubAdapter._hit, [0]
+
+    def hit(self, ctx, raw, repos):
+        seen[0] += 1
+        if seen[0] > good:
+            raise SourceError("rate_limited")
+        return real(self, ctx, raw, repos)
+
+    monkeypatch.setattr(github.GitHubAdapter, "_hit", hit)
+
+
+def test_a_rate_limit_while_reading_hits_stops_the_search_and_says_so(monkeypatch):
+    # Copilot on PR 36: a rate limit on a hit is not "a hit that read badly".
+    fake = FakeGitHub()
+    fake.world["issues"][(IN, 27)] = fake.world["issues"][(IN, 26)] | {
+        "number": 27,
+        "title": f"Also {REQUEST_UUID}",
+    }
+    _rate_limited_after(monkeypatch, good=1)
+    found = ADAPTER.search(context(fake), REQUEST_UUID)
+    assert [o.native_id for o in found.objects] == [f"{IN}#18"]
+    assert found.partial is True and found.stopped_by == "rate_limited"
+
+
+def test_a_rate_limit_on_the_first_hit_fails_the_search_as_rate_limited(monkeypatch):
+    _rate_limited_after(monkeypatch, good=0)
+    with pytest.raises(SourceError) as caught:
+        ADAPTER.search(context(FakeGitHub()), REQUEST_UUID)
+    assert caught.value.reason == "rate_limited"
 
 
 def test_searches_share_a_budget_below_githubs_thirty_a_minute(monkeypatch):

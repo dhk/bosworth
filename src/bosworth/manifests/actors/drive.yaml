@@ -27,8 +27,8 @@ recognises:
     - {host: drive.google.com, path: '^/file/d/[A-Za-z0-9_-]{10,100}(?:/view)?$', object: file}
     - {host: drive.google.com, path: '^/drive/folders/[A-Za-z0-9_-]{10,100}$', object: folder}
 objects:
-  file: {states: [mime_type, modified_time, head_revision_id, trashed]}
-  folder: {states: [modified_time, trashed]}
+  file: {states: [mime_type, modified_time, head_revision_id, trashed], time: modified_time}
+  folder: {states: [modified_time, trashed], time: modified_time}
 search:
   identifiers: [request_uuid, response_uuid]
   free_text: true

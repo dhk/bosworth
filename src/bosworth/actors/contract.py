@@ -28,7 +28,11 @@ from bosworth.actors.egress import EgressClient
 from bosworth.vault import Secret
 
 CHECK_OUTCOMES: frozenset[str] = frozenset({"ok", "unauthorized", "unreachable"})
-SOURCE_ERRORS: frozenset[str] = frozenset({"unauthorized", "not_found", "unexpected"})
+# ``http_error``: an HTTP error status; ``rate_limited``: the source said slow down;
+# ``unexpected``: it answered, but not as that source answers.
+SOURCE_ERRORS: frozenset[str] = frozenset(
+    {"unauthorized", "not_found", "rate_limited", "http_error", "unexpected"}
+)
 
 
 class OutsidePack(Exception):

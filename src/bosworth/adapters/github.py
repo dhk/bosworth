@@ -44,7 +44,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import jwt
@@ -179,6 +179,20 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _time(value: object) -> str | None:
+    """A GitHub timestamp as UTC ISO 8601 (``2026-12-13T08:00:00Z``); ``None`` if absent
+    or unreadable, so a bad value never dates an artifact."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _json(response: EgressResponse) -> Any:
     try:
         return json.loads(response.content)
@@ -188,13 +202,13 @@ def _json(response: EgressResponse) -> Any:
 
 def _status_error(response: EgressResponse) -> SourceError:
     status = response.status_code
-    if status == 403 and response.headers.get("x-ratelimit-remaining") == "0":
-        return SourceError("unexpected")  # rate limited, not refused
+    if status == 429 or (status == 403 and response.headers.get("x-ratelimit-remaining") == "0"):
+        return SourceError("rate_limited")  # rate limited, not refused
     if status in (401, 403):
         return SourceError("unauthorized")
     if status in (404, 410, 422):
         return SourceError("not_found")
-    return SourceError("unexpected")
+    return SourceError("http_error")
 
 
 class GitHubAdapter:
@@ -407,6 +421,11 @@ class GitHubAdapter:
                 except SourceError as exc:
                     if exc.reason == "unauthorized":
                         raise  # the connection needs attention, not a partial answer
+                    if exc.reason == "rate_limited":
+                        # GitHub asked us to stop: reading more hits would be refused too.
+                        if not found:
+                            raise
+                        return SearchResult(tuple(found), partial=True, stopped_by="rate_limited")
                     partial = True  # a hit that read badly: the answer is incomplete
                     continue
                 if hit is not None:
@@ -534,6 +553,9 @@ class GitHubAdapter:
             "base": base.get("ref") if isinstance(base.get("ref"), str) else None,
             "checks": self._checks(ctx, repo, head_sha) if head_sha else None,
             "review_requested": bool(owner) and owner in requested,
+            # When it was opened: fixed, so it orders the trail without making a new
+            # version each time someone comments (updated_at would).
+            "created_at": _time(raw.get("created_at")),
         }
         return SourceObject(
             actor_id=ACTOR_ID,
@@ -569,6 +591,7 @@ class GitHubAdapter:
                     for a in (assignees if isinstance(assignees, list) else [])
                     if isinstance(a, dict) and isinstance(a.get("login"), str)
                 ),
+                "created_at": _time(raw.get("created_at")),
             },
             identifiers=identifiers_in(title, text, *comments),
             links=links_in(text),

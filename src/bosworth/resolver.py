@@ -87,6 +87,22 @@ REFRESH_MODES = frozenset({"if_stale", "always", "never"})
 _URL = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
 # Worst wins when one actor sees several outcomes in one call.
 _SEVERITY = {"ok": 0, "partial": 1, "rate_limited": 2, "failed": 3}
+# Why a source is not ok in this call: the reason that set its status (spec change 5).
+REASONS = frozenset(
+    {
+        "deadline",  # the tool call's time ran out before the source answered in full
+        "rate_limited",  # the source said slow down
+        "timeout",  # one request took too long
+        "network",  # no connection to the source
+        "unavailable",  # the source kept answering with server errors until time ran out
+        "too_large",  # an answer passed the size cap
+        "http_error",  # the source answered with an HTTP error status
+        "unexpected",  # it answered, but not as that source answers
+        "internal",  # a bug in Bosworth's reader
+        "result_limit",  # more matches than a search keeps
+        "artifact_limit",  # over the trail's artifact limit
+    }
+)
 
 
 def _now_iso(now: datetime) -> str:
@@ -135,6 +151,7 @@ class _Sources:
         self.packs: list[WorkPack] = [p for p in found if p is not None]
         self.status: dict[str, str] = {}
         self.read_ok: set[str] = set()  # actors read successfully in this call
+        self.reasons: dict[str, str] = {}  # why each actor's status is not ok (REASONS)
         self.connections: dict[str, Connection] = {}
         self._contexts: dict[str, AdapterContext | None] = {}
         self._stack = ExitStack()
@@ -158,22 +175,41 @@ class _Sources:
     def out_of_time(self, actor_id: str) -> None:
         """The deadline stopped a read. If this call already read the source well, what
         is missing is the rest of the answer (``partial``), not the source (``failed``)."""
-        self.mark(actor_id, "partial" if actor_id in self.read_ok else "failed")
+        self.mark(actor_id, "partial" if actor_id in self.read_ok else "failed", "deadline")
 
     def _egress_failed(self, actor_id: str, reason: str) -> None:
         if reason == "rate_limited":
-            self.mark(actor_id, "rate_limited")
+            self.mark(actor_id, "rate_limited", "rate_limited")
         elif reason == "deadline":
             self.out_of_time(actor_id)
         else:
-            self.mark(actor_id, "failed")
+            self.mark(actor_id, "failed", reason if reason in REASONS else "network")
 
-    def mark(self, actor_id: str, status: str) -> None:
+    def _source_error(self, actor_id: str, reason: str) -> None:
+        if reason == "unauthorized":
+            self.status[actor_id] = "needs_reauth"
+            self.reasons.pop(actor_id, None)  # the status says why; an older reason doesn't
+        elif reason == "rate_limited":
+            self.mark(actor_id, "rate_limited", "rate_limited")
+        else:
+            self.mark(actor_id, "failed", reason if reason in REASONS else "unexpected")
+
+    def mark(self, actor_id: str, status: str, reason: str) -> None:
+        """Set the actor's status if it is worse than what it has, with why (REASONS)."""
         current = self.status.get(actor_id, "ok")
         if current not in _SEVERITY:
             return  # not_configured, needs_reauth or unavailable already says it
         if _SEVERITY.get(status, 3) > _SEVERITY[current]:
             self.status[actor_id] = status
+            self.reasons[actor_id] = reason
+        elif status == current:
+            self.reasons.setdefault(actor_id, reason)
+
+    def reason(self, actor_id: str, status: str) -> str | None:
+        """Why the actor read as ``status`` in this call, if this call set it."""
+        if self.status.get(actor_id) != status:
+            return None
+        return self.reasons.get(actor_id)
 
     def static_status(self, actor: Actor) -> str:
         """The actor's status without calling it: for actors this call did not touch."""
@@ -263,24 +299,22 @@ class _Sources:
             self._egress_failed(actor.id, exc.reason)
             return ()
         except SourceError as exc:
-            if exc.reason == "unauthorized":
-                self.status[actor.id] = "needs_reauth"
-            else:
-                self.mark(actor.id, "failed")
+            self._source_error(actor.id, exc.reason)
             return ()
         except Exception:
             log.exception("%s search failed", actor.id)
-            self.mark(actor.id, "failed")
+            self.mark(actor.id, "failed", "internal")
             return ()
         if not isinstance(result, SearchResult):
-            self.mark(actor.id, "failed")
+            self.mark(actor.id, "failed", "unexpected")
             return ()
         objects = tuple(
             o for o in result.objects if isinstance(o, SourceObject) and o.actor_id == actor.id
         )
         if result.partial:
             limited = result.stopped_by == "rate_limited"
-            self.mark(actor.id, "rate_limited" if limited else "partial")
+            why = result.stopped_by if result.stopped_by in REASONS else "result_limit"
+            self.mark(actor.id, "rate_limited" if limited else "partial", why)
         if objects or not result.partial:
             # It answered with evidence (even if not all of it): the source was read.
             self.read_ok.add(actor.id)
@@ -308,21 +342,21 @@ class _Sources:
                 return "not_found"
             if exc.reason == "unauthorized":
                 return "inaccessible"
-            self.mark(actor.id, "failed")
+            self._source_error(actor.id, exc.reason)
             return "failed"
         except EgressFailed as exc:
             self._egress_failed(actor.id, exc.reason)
             return "failed"
         except Exception:
             log.exception("%s fetch failed", actor.id)
-            self.mark(actor.id, "failed")
+            self.mark(actor.id, "failed", "internal")
             return "failed"
         if (
             not isinstance(found, SourceObject)
             or found.actor_id != actor.id
             or found.native_id != native_id
         ):
-            self.mark(actor.id, "failed")
+            self.mark(actor.id, "failed", "unexpected")
             return "failed"
         self.read_ok.add(actor.id)
         return found
@@ -552,7 +586,7 @@ class _Builder:
         self.left_out.add(item.id)
         self.full = True
         # The evicted artifact's source is the one whose evidence the trail now lacks.
-        self.sources.mark(item.actor_id, "partial")
+        self.sources.mark(item.actor_id, "partial", "artifact_limit")
 
     def _kept_links(self, obj: SourceObject) -> list[str]:
         """The links in the object that an enabled actor recognises: kept with its
@@ -582,7 +616,7 @@ class _Builder:
         when = self._when(actor.id, obj.kind, dict(obj.state))
         if not self._admit(ref.source_ref_id, obj.kind, when):
             # Evidence this source returned is being dropped: its answer is not complete.
-            self.sources.mark(actor.id, "partial")
+            self.sources.mark(actor.id, "partial", "artifact_limit")
             return None
         declared = actor.manifest.objects.get(obj.kind, ())
         stage, named = self._stage_of(obj)
@@ -691,7 +725,7 @@ class _Builder:
                 linked = self.followed[key]
             else:
                 if not self.sources.time_left():
-                    self.sources.mark(actor.id, "partial")
+                    self.sources.mark(actor.id, "partial", "deadline")
                     return
                 linked = self._follow(actor, target, url, item.hop + 1)
                 self.followed[key] = linked
@@ -1052,12 +1086,15 @@ def find_work(
 
         # Hits cut to the limit: each source whose hit was dropped answered only in part.
         for dropped in unregistered[MAX_LIMIT:]:
-            sources.mark(str(dropped["provider"]), "partial")
+            sources.mark(str(dropped["provider"]), "partial", "result_limit")
 
         ranked = sorted(candidates.values(), key=lambda c: (c.rank, c.work.created_at))
         top = [c for c in ranked if ranked and c.rank == ranked[0].rank]
         ambiguous = len(top) >= 2
         result_sources = {a: sources.status.get(a, "ok") for a in sorted(tried)}
+        result_reasons = {
+            a: why for a, st in result_sources.items() if (why := sources.reason(a, st))
+        }
         if not ranked or ambiguous:
             artifacts.record_miss(
                 conn,
@@ -1084,6 +1121,7 @@ def find_work(
             ],
             "unregistered_hits": unregistered[:MAX_LIMIT],
             "sources": result_sources,
+            "source_reasons": result_reasons,
             "ambiguous": ambiguous,
         }
 
@@ -1393,6 +1431,7 @@ def _trail(
         )
 
     source_status: dict[str, str] = {}
+    source_reasons: dict[str, str] = {}
     for actor in sources.actors():
         status = (
             sources.static_status(actor)
@@ -1400,6 +1439,9 @@ def _trail(
             else sources.status.get(actor.id, sources.static_status(actor))
         )
         source_status[actor.id] = status
+        why = sources.reason(actor.id, status) if refresh != "never" else None
+        if why:
+            source_reasons[actor.id] = why
         if actor.adapter is not None and status in ("needs_reauth", "not_configured"):
             interventions.append(
                 {
@@ -1447,5 +1489,6 @@ def _trail(
         "missing": missing,
         "outside_pack": builder.outside,
         "sources": source_status,
+        "source_reasons": source_reasons,
         "complete": complete,
     }
