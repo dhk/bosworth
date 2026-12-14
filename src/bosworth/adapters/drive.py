@@ -189,13 +189,13 @@ def _rate_limited(response: EgressResponse) -> bool:
 
 def _status_error(response: EgressResponse) -> SourceError:
     status = response.status_code
-    if status == 403 and _rate_limited(response):
-        return SourceError("unexpected")  # rate limited, not refused
+    if status == 429 or (status == 403 and _rate_limited(response)):
+        return SourceError("rate_limited")  # rate limited, not refused
     if status in (401, 403):
         return SourceError("unauthorized")
     if status in (404, 410):
         return SourceError("not_found")
-    return SourceError("unexpected")
+    return SourceError("http_error")
 
 
 def _link(file_id: str, mime: str) -> str:
@@ -397,6 +397,11 @@ class DriveAdapter:
                 except SourceError as exc:
                     if exc.reason == "unauthorized":
                         raise  # the connection needs attention, not a partial answer
+                    if exc.reason == "rate_limited":
+                        # Google asked us to stop: reading more files would be refused too.
+                        if not found:
+                            raise
+                        return SearchResult(tuple(found), partial=True, stopped_by="rate_limited")
                     if exc.reason != "not_found":
                         partial = True
                     continue

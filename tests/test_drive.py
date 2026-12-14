@@ -487,7 +487,7 @@ def test_a_search_drive_refuses_is_unauthorized_not_empty():
     assert caught.value.reason == "unauthorized"
 
 
-def test_a_rate_limited_search_is_unexpected_not_unauthorized():
+def test_a_rate_limited_search_is_rate_limited_not_unauthorized():
     fake = FakeDrive()
     fake.world["refuse"] = {"/drive/v3/files": 403}
     original = fake.handle
@@ -504,7 +504,18 @@ def test_a_rate_limited_search_is_unexpected_not_unauthorized():
     fake.handle = handle
     with pytest.raises(SourceError) as caught:
         ADAPTER.search(context(fake), REQUEST_UUID)
-    assert caught.value.reason == "unexpected"
+    assert caught.value.reason == "rate_limited"  # named as such since the packet fixes
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(429, "rate_limited"), (500, "http_error"), (400, "http_error"), (404, "not_found")],
+)
+def test_drive_names_rate_limits_and_http_errors(status, reason):
+    from bosworth.actors.egress import EgressResponse
+    from bosworth.adapters import drive
+
+    assert drive._status_error(EgressResponse(status, {}, b"")).reason == reason
 
 
 def test_a_hit_that_reads_badly_after_others_were_found_makes_the_search_partial():
@@ -625,3 +636,25 @@ def test_a_todoist_link_to_a_google_doc_is_read_through_the_real_adapter(tmp_pat
 def test_the_key_file_round_trips_through_the_vault_unchanged(tmp_path):
     # admin connect strips the whole input; a JSON key keeps its meaning when stripped.
     assert json.loads(key_file().strip()) == json.loads(key_file())
+
+
+def _rate_limited_after(monkeypatch, good: int) -> None:
+    from bosworth.adapters import drive
+
+    real, seen = drive.DriveAdapter._file, [0]
+
+    def file(self, ctx, raw, container):
+        seen[0] += 1
+        if seen[0] > good:
+            raise SourceError("rate_limited")
+        return real(self, ctx, raw, container)
+
+    monkeypatch.setattr(drive.DriveAdapter, "_file", file)
+
+
+def test_a_rate_limit_on_the_first_file_fails_the_search_as_rate_limited(monkeypatch):
+    # As Copilot asked of GitHub on PR 36: a rate limit is not "a hit that read badly".
+    _rate_limited_after(monkeypatch, good=0)
+    with pytest.raises(SourceError) as caught:
+        ADAPTER.search(context(FakeDrive()), REQUEST_UUID)
+    assert caught.value.reason == "rate_limited"
